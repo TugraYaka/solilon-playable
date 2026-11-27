@@ -1,0 +1,951 @@
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -21,6 +21,7 @@
+ 	cocoa_cursorclipping.m \
+ 	cocoa_display.m \
+ 	cocoa_event.m \
++	cocoa_filepanel.m \
+ 	cocoa_icon_utils.m \
+ 	cocoa_main.m \
+ 	cocoa_opengl.m \
+@@ -41,4 +42,5 @@
+ 	systray.c \
+ 	vulkan.c \
+ 	window.c \
++	winemac.drv.spec \
+ 	winemac.rc
+--- a/dlls/winemac.drv/unixlib.h
++++ b/dlls/winemac.drv/unixlib.h
+@@ -23,6 +23,9 @@
+ {
+     unix_init,
+     unix_quit_result,
++    unix_file_panel_begin,
++    unix_file_panel_poll,
++    unix_file_panel_cancel,
+     unix_funcs_count
+ };
+ 
+@@ -52,6 +55,25 @@
+     int result;
+ };
+ 
++/* macdrv_file_panel_begin params */
++struct file_panel_begin_params
++{
++    UINT64 title;
++    UINT64 directory;
++    UINT64 filename;
++    UINT64 patterns;
++    UINT32 flags;
++    UINT32 pad;
++};
++
++/* macdrv_file_panel_poll params */
++struct file_panel_poll_params
++{
++    UINT64 buffer;
++    UINT32 size;
++    UINT32 pad;
++};
++
+ /* macdrv_app_icon result */
+ struct app_icon_entry
+ {
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -60,6 +60,7 @@
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+ bool enable_app_nap = false;
++static bool native_file_dialogs = true;
+ 
+ UINT64 app_icon_callback = 0;
+ UINT64 app_quit_request_callback = 0;
+@@ -389,6 +390,9 @@
+     if (!get_config_key(hkey, appkey, "EnableAppNap", buffer, sizeof(buffer)))
+         enable_app_nap = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "NativeFileDialogs", buffer, sizeof(buffer)))
++        native_file_dialogs = IS_OPTION_TRUE(buffer[0]);
++
+     /* Don't use appkey.  The DPI and monitor sizes should be consistent for all
+        processes in the prefix. */
+     if (!get_config_key(hkey, NULL, "RetinaMode", buffer, sizeof(buffer)))
+@@ -641,11 +645,47 @@
+     return 0;
+ }
+ 
++static NTSTATUS macdrv_file_panel_begin_call(void *arg)
++{
++    struct file_panel_begin_params *params = arg;
++    if (!native_file_dialogs) return STATUS_NOT_SUPPORTED;
++    if (macdrv_file_panel_begin(params->flags, (const char *)(UINT_PTR)params->title,
++                                (const char *)(UINT_PTR)params->directory,
++                                (const char *)(UINT_PTR)params->filename,
++                                (const char *)(UINT_PTR)params->patterns))
++        return STATUS_DEVICE_BUSY;
++    return STATUS_SUCCESS;
++}
+ 
++static NTSTATUS macdrv_file_panel_poll_call(void *arg)
++{
++    struct file_panel_poll_params *params = arg;
++    unsigned int size = params->size;
++    int ret = macdrv_file_panel_poll((char *)(UINT_PTR)params->buffer, &size);
++    params->size = size;
++    switch (ret)
++    {
++    case 0: return STATUS_SUCCESS;
++    case 1: return STATUS_PENDING;
++    case -2: return STATUS_BUFFER_TOO_SMALL;
++    default: return STATUS_CANCELLED;
++    }
++}
++
++static NTSTATUS macdrv_file_panel_cancel_call(void *arg)
++{
++    macdrv_file_panel_cancel();
++    return STATUS_SUCCESS;
++}
++
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     macdrv_init,
+     macdrv_quit_result,
++    macdrv_file_panel_begin_call,
++    macdrv_file_panel_poll_call,
++    macdrv_file_panel_cancel_call,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -678,6 +718,9 @@
+ {
+     wow64_init,
+     macdrv_quit_result,
++    macdrv_file_panel_begin_call,
++    macdrv_file_panel_poll_call,
++    macdrv_file_panel_cancel_call,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -222,6 +222,10 @@
+ extern void macdrv_beep(void);
+ extern void macdrv_set_application_icon(CFArrayRef images, CFURLRef url /* CrossOver Hack 13440 */);
+ extern void macdrv_quit_reply(int reply);
++extern int macdrv_file_panel_begin(unsigned int flags, const char *title, const char *directory,
++                                   const char *filename, const char *patterns);
++extern int macdrv_file_panel_poll(char *buffer, unsigned int *size);
++extern void macdrv_file_panel_cancel(void);
+ extern bool macdrv_using_input_method(void);
+ extern void macdrv_set_mouse_capture_window(macdrv_window window);
+ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
+--- a/dlls/winemac.drv/macdrv_res.h
++++ b/dlls/winemac.drv/macdrv_res.h
+@@ -38,4 +38,9 @@
+ #define STRING_MENU_ITEM_BRING_ALL_TO_FRONT     0x114
+ 
+ 
++#define MACDRV_FILE_PANEL_SAVE     0x1
++#define MACDRV_FILE_PANEL_FOLDERS  0x2
++#define MACDRV_FILE_PANEL_MULTI    0x4
++#define MACDRV_FILE_PANEL_FILES    0x8
++
+ #endif
+--- a/dlls/winemac.drv/dllmain.c
++++ b/dlls/winemac.drv/dllmain.c
+@@ -19,10 +19,13 @@
+  */
+ 
+ #include <stdarg.h>
++#include <string.h>
++#include <wchar.h>
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winnls.h"
+ #include "ntgdi.h"
+ #include "macdrv_res.h"
+ #include "shellapi.h"
+@@ -111,6 +114,175 @@
+ {
+     struct quit_result_params params = { .result = reply };
+     MACDRV_CALL(quit_result, &params);
++}
++
++
++static char *wide_to_utf8(const WCHAR *str)
++{
++    char *ret;
++    int len;
++
++    if (!str || !*str) return NULL;
++    len = WideCharToMultiByte(CP_UTF8, 0, str, -1, NULL, 0, NULL, NULL);
++    if (!(ret = HeapAlloc(GetProcessHeap(), 0, len))) return NULL;
++    WideCharToMultiByte(CP_UTF8, 0, str, -1, ret, len, NULL, NULL);
++    return ret;
++}
++
++static char *unix_directory(const WCHAR *path)
++{
++    DWORD attr;
++    WCHAR *copy, *slash;
++    char *ret = NULL;
++
++    if (!path || !*path) return NULL;
++    attr = GetFileAttributesW(path);
++    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
++        return wine_get_unix_file_name(path);
++    if (!(copy = HeapAlloc(GetProcessHeap(), 0, (lstrlenW(path) + 1) * sizeof(WCHAR)))) return NULL;
++    lstrcpyW(copy, path);
++    if ((slash = wcsrchr(copy, '\\')) || (slash = wcsrchr(copy, '/')))
++    {
++        *slash = 0;
++        if (slash > copy && slash[-1] == ':') lstrcatW(copy, L"\\");
++        attr = GetFileAttributesW(copy);
++        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
++            ret = wine_get_unix_file_name(copy);
++    }
++    HeapFree(GetProcessHeap(), 0, copy);
++    return ret;
++}
++
++/***********************************************************************
++ *              macdrv_file_panel  (MACDRV.@)
++ *
++ * Shows a native Cocoa open/save panel. Returns 1 with a double-null
++ * terminated list of DOS paths in *result, 0 if cancelled, or -1 if the
++ * native panel is not available.
++ */
++int CDECL macdrv_file_panel(HWND owner, UINT flags, const WCHAR *title, const WCHAR *directory,
++                            const WCHAR *filename, const WCHAR *patterns, WCHAR **result)
++{
++    struct file_panel_begin_params begin = { 0 };
++    struct file_panel_poll_params poll = { 0 };
++    const WCHAR *name = NULL;
++    char *utitle, *udir = NULL, *uname = NULL, *upatterns, *buffer;
++    BOOL owner_disabled = FALSE, quit = FALSE;
++    int quit_code = 0, ret = -1;
++    NTSTATUS status;
++    WCHAR *out = NULL;
++    SIZE_T out_len = 0;
++    MSG msg;
++    char *p;
++
++    *result = NULL;
++
++    if (filename && *filename)
++    {
++        name = filename;
++        if (wcschr(filename, '\\') || wcschr(filename, '/') || wcschr(filename, ':'))
++        {
++            const WCHAR *slash = wcsrchr(filename, '\\');
++            const WCHAR *fslash = wcsrchr(filename, '/');
++            if (fslash > slash) slash = fslash;
++            udir = unix_directory(filename);
++            name = slash ? slash + 1 : wcschr(filename, ':') + 1;
++        }
++    }
++    if (!udir) udir = unix_directory(directory);
++    if (name && (wcschr(name, '*') || wcschr(name, '?'))) name = NULL;
++
++    utitle = wide_to_utf8(title);
++    uname = wide_to_utf8(name);
++    upatterns = wide_to_utf8(patterns);
++
++    begin.flags = flags;
++    begin.title = (UINT_PTR)utitle;
++    begin.directory = (UINT_PTR)udir;
++    begin.filename = (UINT_PTR)uname;
++    begin.patterns = (UINT_PTR)upatterns;
++    status = MACDRV_CALL(file_panel_begin, &begin);
++
++    HeapFree(GetProcessHeap(), 0, utitle);
++    HeapFree(GetProcessHeap(), 0, udir);
++    HeapFree(GetProcessHeap(), 0, uname);
++    HeapFree(GetProcessHeap(), 0, upatterns);
++    if (status) return -1;
++
++    if (owner) owner = GetAncestor(owner, GA_ROOT);
++    if (owner && IsWindowEnabled(owner))
++    {
++        EnableWindow(owner, FALSE);
++        owner_disabled = TRUE;
++    }
++
++    poll.size = 4096;
++    buffer = HeapAlloc(GetProcessHeap(), 0, poll.size);
++    for (;;)
++    {
++        poll.buffer = (UINT_PTR)buffer;
++        status = MACDRV_CALL(file_panel_poll, &poll);
++        if (status == STATUS_BUFFER_TOO_SMALL)
++        {
++            HeapFree(GetProcessHeap(), 0, buffer);
++            buffer = HeapAlloc(GetProcessHeap(), 0, poll.size);
++            continue;
++        }
++        if (status != STATUS_PENDING) break;
++
++        MsgWaitForMultipleObjectsEx(0, NULL, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
++        {
++            if (msg.message == WM_QUIT)
++            {
++                if (!quit) MACDRV_CALL(file_panel_cancel, NULL);
++                quit = TRUE;
++                quit_code = msg.wParam;
++                break;
++            }
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++    }
++
++    if (owner_disabled) EnableWindow(owner, TRUE);
++    if (owner) SetForegroundWindow(owner);
++    if (quit) PostQuitMessage(quit_code);
++
++    TRACE("panel status %#lx\n", (long)status);
++    if (status == STATUS_SUCCESS)
++    {
++        ret = 0;
++        for (p = buffer; *p; p += strlen(p) + 1)
++        {
++            WCHAR *dos = wine_get_dos_file_name(p), *grown;
++            SIZE_T len;
++
++            TRACE("%s -> %s\n", debugstr_a(p), debugstr_w(dos));
++            if (!dos) continue;
++            len = lstrlenW(dos) + 1;
++            grown = out ? HeapReAlloc(GetProcessHeap(), 0, out, (out_len + len + 1) * sizeof(WCHAR))
++                        : HeapAlloc(GetProcessHeap(), 0, (len + 1) * sizeof(WCHAR));
++            if (grown)
++            {
++                out = grown;
++                memcpy(out + out_len, dos, len * sizeof(WCHAR));
++                out_len += len;
++                out[out_len] = 0;
++            }
++            HeapFree(GetProcessHeap(), 0, dos);
++        }
++        if (out)
++        {
++            *result = out;
++            ret = 1;
++        }
++    }
++    else ret = 0;
++
++    HeapFree(GetProcessHeap(), 0, buffer);
++    TRACE("returning %d\n", ret);
++    return ret;
+ }
+ 
+ 
+--- a/dlls/comdlg32/cdlg.h
++++ b/dlls/comdlg32/cdlg.h
+@@ -29,6 +29,13 @@
+ extern HINSTANCE COMDLG32_hInstance;
+ extern HANDLE COMDLG32_hActCtx;
+ 
++#define NATIVE_PANEL_SAVE     0x1
++#define NATIVE_PANEL_FOLDERS  0x2
++#define NATIVE_PANEL_MULTI    0x4
++
++extern int COMDLG32_NativeFilePanel(HWND owner, UINT flags, const WCHAR *title, const WCHAR *directory,
++                                    const WCHAR *filename, const WCHAR *patterns, WCHAR **result);
++
+ void	COMDLG32_SetCommDlgExtendedError(DWORD err);
+ 
+ /* Find/Replace local definitions */
+--- a/dlls/comdlg32/cdlg32.c
++++ b/dlls/comdlg32/cdlg32.c
+@@ -221,3 +221,25 @@
+ 
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
++
++/***********************************************************************
++ *	COMDLG32_NativeFilePanel			[internal]
++ *
++ * Shows the host's native file panel through the display driver.
++ * Returns 1 on success, 0 if cancelled, -1 if unavailable.
++ */
++int COMDLG32_NativeFilePanel(HWND owner, UINT flags, const WCHAR *title, const WCHAR *directory,
++                             const WCHAR *filename, const WCHAR *patterns, WCHAR **result)
++{
++    static int (CDECL *panel)(HWND, UINT, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR **);
++    HMODULE module;
++
++    *result = NULL;
++    if (!panel)
++    {
++        GetDesktopWindow();
++        if (!(module = GetModuleHandleW(L"winemac.drv"))) return -1;
++        if (!(panel = (void *)GetProcAddress(module, "macdrv_file_panel"))) return -1;
++    }
++    return panel(owner, flags, title, directory, filename, patterns, result);
++}
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -532,8 +532,138 @@
+  *
+  * Call GetFileName95 with this structure and clean the memory.
+  */
++static BOOL store_native_string(FileOpenDlgInfos *info, const WCHAR *str, int len, WCHAR *dst, DWORD max)
++{
++    if (info->unicode)
++    {
++        if (len > max) return FALSE;
++        memcpy(dst, str, len * sizeof(WCHAR));
++        return TRUE;
++    }
++    if (WideCharToMultiByte(CP_ACP, 0, str, len, NULL, 0, NULL, NULL) > max) return FALSE;
++    WideCharToMultiByte(CP_ACP, 0, str, len, (char *)dst, max, NULL, NULL);
++    return TRUE;
++}
++
++static WORD native_offset(FileOpenDlgInfos *info, const WCHAR *str, int len)
++{
++    if (info->unicode || !len) return len;
++    return WideCharToMultiByte(CP_ACP, 0, str, len, NULL, 0, NULL, NULL);
++}
++
++/* Returns -1 when the native panel is unavailable and the Wine dialog should be used. */
++static int native_file_dialog(FileOpenDlgInfos *info, UINT dlg_type)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    const WCHAR *patterns = NULL, *first, *name, *ext, *p;
++    WCHAR *result, *out;
++    UINT flags = 0, count = 0;
++    int ret, dir_len, out_len, name_off;
++    BOOL add_ext;
++
++    if (ofn->Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE)) return -1;
++    if (dlg_type == SAVE_DIALOG) flags |= NATIVE_PANEL_SAVE;
++    if (ofn->Flags & OFN_ALLOWMULTISELECT) flags |= NATIVE_PANEL_MULTI;
++
++    if (info->filter)
++    {
++        DWORD index = ofn->nFilterIndex ? ofn->nFilterIndex : 1;
++        const WCHAR *filter = info->filter;
++        while (*filter)
++        {
++            const WCHAR *spec = filter + lstrlenW(filter) + 1;
++            if (!*spec) break;
++            if (!patterns) patterns = spec;
++            if (!--index) { patterns = spec; break; }
++            filter = spec + lstrlenW(spec) + 1;
++        }
++    }
++
++    ret = COMDLG32_NativeFilePanel(ofn->hwndOwner, flags, info->title, info->initdir,
++                                   info->filename, patterns, &result);
++    if (ret <= 0)
++    {
++        if (!ret) COMDLG32_SetCommDlgExtendedError(0);
++        return ret;
++    }
++
++    for (p = result; *p; p += lstrlenW(p) + 1) count++;
++    first = result;
++    name = wcsrchr(first, '\\');
++    name = name ? name + 1 : first;
++    dir_len = name - first;
++    if (dir_len > 3) dir_len--;
++
++    ext = wcsrchr(name, '.');
++    add_ext = count == 1 && !ext && info->defext && *info->defext;
++
++    out = malloc((lstrlenW(first) + 2) * sizeof(WCHAR) + (add_ext ? (lstrlenW(info->defext) + 1) * sizeof(WCHAR) : 0) +
++                 (count > 1 ? (p - result + 2) * sizeof(WCHAR) : 0));
++    if (count > 1)
++    {
++        memcpy(out, first, dir_len * sizeof(WCHAR));
++        out_len = dir_len;
++        out[out_len++] = 0;
++        name_off = out_len;
++        for (p = result; *p; p += lstrlenW(p) + 1)
++        {
++            const WCHAR *file = wcsrchr(p, '\\');
++            file = file ? file + 1 : p;
++            lstrcpyW(out + out_len, file);
++            out_len += lstrlenW(file) + 1;
++        }
++        out[out_len++] = 0;
++        ext = NULL;
++    }
++    else
++    {
++        lstrcpyW(out, first);
++        if (add_ext)
++        {
++            lstrcatW(out, L".");
++            lstrcatW(out, info->defext);
++        }
++        out_len = lstrlenW(out) + 1;
++        name_off = name - first;
++        ext = wcsrchr(out + name_off, '.');
++    }
++
++    if (!ofn->lpstrFile || !store_native_string(info, out, out_len, ofn->lpstrFile, ofn->nMaxFile))
++    {
++        if (ofn->lpstrFile && ofn->nMaxFile >= 2)
++            *(WORD *)ofn->lpstrFile = info->unicode ? out_len : WideCharToMultiByte(CP_ACP, 0, out, out_len, NULL, 0, NULL, NULL);
++        COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++        free(out);
++        HeapFree(GetProcessHeap(), 0, result);
++        return 0;
++    }
++
++    ofn->nFileOffset = native_offset(info, out, name_off);
++    ofn->nFileExtension = ext ? native_offset(info, out, ext + 1 - out) : (count > 1 ? 0 : native_offset(info, out, out_len - 1));
++
++    if (ofn->lpstrFileTitle && ofn->nMaxFileTitle && count == 1)
++    {
++        const WCHAR *title = out + name_off;
++        store_native_string(info, title, min(lstrlenW(title) + 1, (int)ofn->nMaxFileTitle), ofn->lpstrFileTitle, ofn->nMaxFileTitle);
++    }
++
++    if (!(ofn->Flags & OFN_NOCHANGEDIR))
++    {
++        WCHAR *dir = malloc((name - first + 1) * sizeof(WCHAR));
++        lstrcpynW(dir, first, name - first + 1);
++        SetCurrentDirectoryW(dir);
++        free(dir);
++    }
++
++    COMDLG32_SetCommDlgExtendedError(0);
++    free(out);
++    HeapFree(GetProcessHeap(), 0, result);
++    return 1;
++}
++
+ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
+ {
++    int native;
+     WCHAR *current_dir = NULL;
+     unsigned int i;
+     BOOL ret;
+@@ -543,10 +673,19 @@
+     {
+         current_dir = malloc(MAX_PATH * sizeof(WCHAR));
+         GetCurrentDirectoryW(MAX_PATH, current_dir);
++    }
++
++    native = native_file_dialog(info, dlg_type);
++    if (native >= 0)
++    {
++        ret = native;
++        dlg_type = ~0u;
+     }
+ 
+     switch (dlg_type)
+     {
++    case ~0u:
++        break;
+     case OPEN_DIALOG:
+         ret = GetFileName95(info);
+         break;
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -2519,12 +2519,83 @@
+     return ref;
+ }
+ 
++static HRESULT show_native_panel(FileDialogImpl *This, HWND owner)
++{
++    const WCHAR *patterns = NULL;
++    WCHAR *dir = NULL, *result, *p;
++    PIDLIST_ABSOLUTE *pidls;
++    IShellFolder *desktop;
++    IShellItem *folder;
++    UINT flags = 0, count = 0, i;
++    HRESULT hr;
++    int ret;
++
++    if (This->dlg_type == ITEMDLG_TYPE_SAVE) flags |= NATIVE_PANEL_SAVE;
++    if (This->options & FOS_PICKFOLDERS) flags |= NATIVE_PANEL_FOLDERS;
++    if (This->options & FOS_ALLOWMULTISELECT) flags |= NATIVE_PANEL_MULTI;
++    if (This->filterspec_count && This->filetypeindex < This->filterspec_count)
++        patterns = This->filterspecs[This->filetypeindex].pszSpec;
++
++    folder = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
++    if (folder) IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &dir);
++
++    ret = COMDLG32_NativeFilePanel(owner, flags, This->custom_title, dir, This->set_filename, patterns, &result);
++    CoTaskMemFree(dir);
++    if (ret < 0) return E_NOTIMPL;
++    if (!ret) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
++
++    for (p = result; *p; p += lstrlenW(p) + 1) count++;
++    pidls = calloc(count, sizeof(*pidls));
++    for (i = 0, p = result; *p; p += lstrlenW(p) + 1, i++)
++    {
++        WCHAR *path = p, *name = wcsrchr(p, '\\'), *buf = NULL;
++        if (This->dlg_type == ITEMDLG_TYPE_SAVE && This->default_ext && *This->default_ext &&
++            !wcschr(name ? name : p, '.'))
++        {
++            buf = malloc((lstrlenW(p) + lstrlenW(This->default_ext) + 2) * sizeof(WCHAR));
++            lstrcpyW(buf, p);
++            lstrcatW(buf, L".");
++            lstrcatW(buf, This->default_ext);
++            path = buf;
++        }
++        pidls[i] = SHSimpleIDListFromPath(path);
++        free(buf);
++    }
++
++    if (This->psia_results)
++    {
++        IShellItemArray_Release(This->psia_results);
++        This->psia_results = NULL;
++    }
++    hr = SHGetDesktopFolder(&desktop);
++    if (SUCCEEDED(hr))
++    {
++        hr = SHCreateShellItemArray(NULL, desktop, count, (PCUITEMID_CHILD_ARRAY)pidls, &This->psia_results);
++        IShellFolder_Release(desktop);
++    }
++
++    if (count == 1)
++    {
++        WCHAR *name = wcsrchr(result, '\\');
++        set_file_name(This, name ? name + 1 : result);
++    }
++
++    for (i = 0; i < count; i++) ILFree(pidls[i]);
++    free(pidls);
++    HeapFree(GetProcessHeap(), 0, result);
++    return FAILED(hr) ? hr : S_OK;
++}
++
+ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
++    HRESULT hr;
+     TRACE("%p (%p)\n", iface, hwndOwner);
+ 
+     This->opendropdown_has_selection = FALSE;
++
++    hr = show_native_panel(This, hwndOwner);
++    if (hr != E_NOTIMPL) return hr;
+ 
+     return create_dialog(This, hwndOwner);
+ }
+--- a/dlls/shell32/brsfolder.c
++++ b/dlls/shell32/brsfolder.c
+@@ -1202,8 +1202,39 @@
+     lpbi->iImage = bi.iImage;
+     return lpid;
+ }
++
+ 
++static int native_browse_folder(BROWSEINFOW *lpbi, LPITEMIDLIST *pidl)
++{
++    static int (CDECL *panel)(HWND, UINT, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, WCHAR **);
++    WCHAR root[MAX_PATH], *result, *name;
++    HMODULE module;
++    UINT flags = 0x2;
++    int ret;
+ 
++    if (lpbi->ulFlags & (BIF_BROWSEFORCOMPUTER | BIF_BROWSEFORPRINTER)) return -1;
++    if (!panel)
++    {
++        GetDesktopWindow();
++        if (!(module = GetModuleHandleW(L"winemac.drv"))) return -1;
++        if (!(panel = (void *)GetProcAddress(module, "macdrv_file_panel"))) return -1;
++    }
++    if (lpbi->ulFlags & BIF_BROWSEINCLUDEFILES) flags |= 0x8;
++    if (!lpbi->pidlRoot || !SHGetPathFromIDListW(lpbi->pidlRoot, root)) root[0] = 0;
++
++    ret = panel(lpbi->hwndOwner, flags, lpbi->lpszTitle, root[0] ? root : NULL, NULL, NULL, &result);
++    if (ret <= 0) return ret;
++
++    *pidl = ILCreateFromPathW(result);
++    if (lpbi->pszDisplayName)
++    {
++        name = wcsrchr(result, '\\');
++        lstrcpynW(lpbi->pszDisplayName, name && name[1] ? name + 1 : result, MAX_PATH);
++    }
++    HeapFree(GetProcessHeap(), 0, result);
++    return *pidl ? 1 : 0;
++}
++
+ /*************************************************************************
+  * SHBrowseForFolderW [SHELL32.@]
+  *
+@@ -1218,8 +1249,10 @@
+     const WCHAR * templateName;
+     INITCOMMONCONTROLSEX icex;
+ 
+-    info.hWnd = 0;
+     info.pidlRet = NULL;
++    if (native_browse_folder(lpbi, &info.pidlRet) >= 0) return info.pidlRet;
++
++    info.hWnd = 0;
+     info.lpBrowseInfo = lpbi;
+     info.hwndTreeView = NULL;
+ 
+--- /dev/null
++++ b/dlls/winemac.drv/cocoa_filepanel.m
+@@ -0,0 +1,250 @@
++/*
++ * MACDRV native Cocoa open/save panels
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#import <Cocoa/Cocoa.h>
++#include <fnmatch.h>
++#include "macdrv_cocoa.h"
++#import "cocoa_app.h"
++
++enum
++{
++    PANEL_IDLE,
++    PANEL_OPEN,
++    PANEL_DONE,
++    PANEL_CANCELLED,
++};
++
++@interface WineFilePanelDelegate : NSObject <NSOpenSavePanelDelegate>
++{
++    NSArray *patterns;
++}
++- (instancetype) initWithPatterns:(NSArray *)array;
++@end
++
++@implementation WineFilePanelDelegate
++
++- (instancetype) initWithPatterns:(NSArray *)array
++{
++    if ((self = [super init]))
++        patterns = [array copy];
++    return self;
++}
++
++- (void) dealloc
++{
++    [patterns release];
++    [super dealloc];
++}
++
++- (BOOL) panel:(id)sender shouldEnableURL:(NSURL *)url
++{
++    NSNumber *isDirectory = nil;
++    const char *name;
++
++    if (![patterns count]) return YES;
++    [url getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:NULL];
++    if ([isDirectory boolValue]) return YES;
++
++    name = [[[url lastPathComponent] lowercaseString] UTF8String];
++    for (NSString *pattern in patterns)
++        if (name && !fnmatch([pattern UTF8String], name, 0)) return YES;
++    return NO;
++}
++
++@end
++
++static pthread_mutex_t panel_mutex = PTHREAD_MUTEX_INITIALIZER;
++static int panel_state = PANEL_IDLE;
++static NSArray *panel_results;
++static NSSavePanel *current_panel;
++
++static NSString *string_or_nil(const char *str)
++{
++    return (str && *str) ? [NSString stringWithUTF8String:str] : nil;
++}
++
++static NSArray *parse_patterns(NSString *spec)
++{
++    NSMutableArray *patterns = [NSMutableArray array];
++
++    for (NSString *item in [spec componentsSeparatedByString:@";"])
++    {
++        NSString *pattern = [[item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] lowercaseString];
++        if (![pattern length]) continue;
++        if ([pattern isEqualToString:@"*"] || [pattern isEqualToString:@"*.*"]) return @[];
++        [patterns addObject:pattern];
++    }
++    return patterns;
++}
++
++int macdrv_file_panel_begin(unsigned int flags, const char *title, const char *directory,
++                            const char *filename, const char *patterns)
++{
++@autoreleasepool
++{
++    NSString *titleString = string_or_nil(title);
++    NSString *directoryString = string_or_nil(directory);
++    NSString *nameString = string_or_nil(filename);
++    NSArray *patternList = patterns ? parse_patterns([NSString stringWithUTF8String:patterns]) : @[];
++
++    pthread_mutex_lock(&panel_mutex);
++    if (panel_state != PANEL_IDLE)
++    {
++        pthread_mutex_unlock(&panel_mutex);
++        return -1;
++    }
++    panel_state = PANEL_OPEN;
++    pthread_mutex_unlock(&panel_mutex);
++
++    [titleString retain];
++    [directoryString retain];
++    [nameString retain];
++    [patternList retain];
++
++    OnMainThreadAsync(^{
++        NSSavePanel *panel;
++        WineFilePanelDelegate *delegate = nil;
++
++        if (flags & MACDRV_FILE_PANEL_SAVE)
++            panel = [NSSavePanel savePanel];
++        else
++        {
++            NSOpenPanel *openPanel = [NSOpenPanel openPanel];
++            BOOL folders = (flags & MACDRV_FILE_PANEL_FOLDERS) != 0;
++            openPanel.canChooseDirectories = folders;
++            openPanel.canChooseFiles = !folders || (flags & MACDRV_FILE_PANEL_FILES);
++            openPanel.allowsMultipleSelection = (flags & MACDRV_FILE_PANEL_MULTI) != 0;
++            openPanel.resolvesAliases = YES;
++            panel = openPanel;
++        }
++
++        panel.canCreateDirectories = YES;
++        panel.treatsFilePackagesAsDirectories = YES;
++        if (titleString)
++        {
++            panel.title = titleString;
++            panel.message = titleString;
++        }
++        if (directoryString)
++            panel.directoryURL = [NSURL fileURLWithPath:directoryString isDirectory:YES];
++        if (nameString && (flags & MACDRV_FILE_PANEL_SAVE))
++            panel.nameFieldStringValue = nameString;
++        if ([patternList count] && !(flags & (MACDRV_FILE_PANEL_SAVE | MACDRV_FILE_PANEL_FOLDERS)))
++        {
++            delegate = [[WineFilePanelDelegate alloc] initWithPatterns:patternList];
++            panel.delegate = delegate;
++        }
++
++        [titleString release];
++        [directoryString release];
++        [nameString release];
++        [patternList release];
++
++        current_panel = [panel retain];
++        [[WineApplicationController sharedController] transformProcessToForeground:YES];
++        [NSApp activateIgnoringOtherApps:YES];
++        panel.level = NSModalPanelWindowLevel;
++
++        [panel beginWithCompletionHandler:^(NSModalResponse response){
++            NSMutableArray *paths = [NSMutableArray array];
++
++            if (response == NSModalResponseOK)
++            {
++                if ([panel isKindOfClass:[NSOpenPanel class]])
++                {
++                    for (NSURL *url in [(NSOpenPanel *)panel URLs])
++                        if ([url path]) [paths addObject:[url path]];
++                }
++                else if ([[panel URL] path])
++                    [paths addObject:[[panel URL] path]];
++            }
++
++            pthread_mutex_lock(&panel_mutex);
++            panel_results = [paths retain];
++            panel_state = [paths count] ? PANEL_DONE : PANEL_CANCELLED;
++            pthread_mutex_unlock(&panel_mutex);
++
++            panel.delegate = nil;
++            [delegate release];
++            [current_panel release];
++            current_panel = nil;
++        }];
++        [panel makeKeyAndOrderFront:nil];
++    });
++
++    return 0;
++}
++}
++
++int macdrv_file_panel_poll(char *buffer, unsigned int *size)
++{
++@autoreleasepool
++{
++    unsigned int needed = 1, pos = 0;
++    int ret;
++
++    pthread_mutex_lock(&panel_mutex);
++    switch (panel_state)
++    {
++    case PANEL_OPEN:
++        ret = 1;
++        break;
++    case PANEL_DONE:
++        for (NSString *path in panel_results)
++            needed += strlen([path fileSystemRepresentation]) + 1;
++        if (needed > *size)
++        {
++            *size = needed;
++            ret = -2;
++            break;
++        }
++        for (NSString *path in panel_results)
++        {
++            const char *str = [path fileSystemRepresentation];
++            size_t len = strlen(str) + 1;
++            memcpy(buffer + pos, str, len);
++            pos += len;
++        }
++        buffer[pos] = 0;
++        *size = needed;
++        [panel_results release];
++        panel_results = nil;
++        panel_state = PANEL_IDLE;
++        ret = 0;
++        break;
++    case PANEL_CANCELLED:
++        [panel_results release];
++        panel_results = nil;
++        panel_state = PANEL_IDLE;
++        ret = -1;
++        break;
++    default:
++        ret = -1;
++        break;
++    }
++    pthread_mutex_unlock(&panel_mutex);
++    return ret;
++}
++}
++
++void macdrv_file_panel_cancel(void)
++{
++    OnMainThreadAsync(^{
++        [current_panel cancel:nil];
++    });
++}
+--- /dev/null
++++ b/dlls/winemac.drv/winemac.drv.spec
+@@ -0,0 +1 @@
++@ cdecl macdrv_file_panel(long long wstr wstr wstr wstr ptr)

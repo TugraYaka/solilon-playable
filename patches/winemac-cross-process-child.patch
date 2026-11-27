@@ -1,0 +1,390 @@
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 1ec3729..f461c4d 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -243,6 +243,9 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+ 
+     WineMetalView *_metalView;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
++@public
++    CALayer *_exportContainer;
++    NSMutableArray *_exportedSubviews;
+ }
+ 
+ @property (readonly, nonatomic) BOOL everHadGLContext;
+@@ -257,6 +260,7 @@ - (void) wine_setBackingSize:(const int*)newBackingSize;
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
++    - (void) setCALayerHostFrame:(CGRect)frame hidden:(BOOL)hidden forContextId:(CAContextID)contextId;
+ 
+ @end
+ 
+@@ -576,11 +580,11 @@ - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
+         if (!_caLayerHosts)
+             _caLayerHosts = [[NSMutableDictionary alloc] init];
+ 
+-        [self removeCALayerHostView:contextId];
++        if ([_caLayerHosts objectForKey:@(contextId)]) return;
+ 
+         CALayerHost* host = [CALayerHost layer];
+         [host setContextId:contextId];
+-        host.magnificationFilter = kCAFilterNearest;
++        host.magnificationFilter = kCAFilterLinear;
+         host.contentsScale = retina_on ? 2.0 : 1.0;
+         host.frame = self.layer.bounds;
+         host.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+@@ -598,6 +602,18 @@ - (void) removeCALayerHostView:(CAContextID)contextId
+         [_caLayerHosts removeObjectForKey:key];
+     }
+ 
++    - (void) setCALayerHostFrame:(CGRect)frame hidden:(BOOL)hidden forContextId:(CAContextID)contextId
++    {
++        CALayerHost* host = [_caLayerHosts objectForKey:@(contextId)];
++        if (!host) return;
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        host.autoresizingMask = kCALayerNotSizable;
++        host.frame = frame;
++        host.hidden = hidden;
++        [CATransaction commit];
++    }
++
+     - (void) setLayerRetinaProperties:(BOOL)mode
+     {
+         [self layer].contentsScale = mode ? 2.0 : 1.0;
+@@ -3757,6 +3773,22 @@ - (CAMetalLayer*) layer
+     return offscreen_layer;
+ }
+ 
++- (CAContextID) contextId
++{
++    return context_id;
++}
++
++- (void) setLayerBounds:(CGRect)bounds
++{
++    CAMetalLayer *layer = offscreen_layer;
++    OnMainThreadAsync(^{
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [layer setBounds:cgrect_mac_from_win(bounds)];
++        [CATransaction commit];
++    });
++}
++
+ - (void) dealloc
+ {
+     if (context_id) macdrv_release_remote_layer(hwnd, context_id);
+@@ -3808,6 +3840,116 @@ void macdrv_destroy_swapchain(id<WineMetalSwapChain> swapchain)
+ }
+ }
+ 
++unsigned int macdrv_swapchain_get_context_id(id<WineMetalSwapChain> swapchain)
++{
++    if (![swapchain isKindOfClass:[CAContextSwapChain class]]) return 0;
++    return [(CAContextSwapChain*)swapchain contextId];
++}
++
++void macdrv_swapchain_set_bounds(id<WineMetalSwapChain> swapchain, CGRect bounds)
++{
++@autoreleasepool
++{
++    if ([swapchain isKindOfClass:[CAContextSwapChain class]])
++        [(CAContextSwapChain*)swapchain setLayerBounds:bounds];
++}
++}
++
++static void resize_exported_view(WineContentView *view, CGRect bounds)
++{
++    CGRect rect = cgrect_mac_from_win(bounds);
++    CGRect local = CGRectMake(0, 0, rect.size.width, rect.size.height);
++    CALayer *container = view->_exportContainer;
++
++    [view setFrame:NSRectFromCGRect(local)];
++    [container setBounds:local];
++    [container setPosition:CGPointMake(0, 0)];
++    [container setContentsScale:retina_on ? 2.0 : 1.0];
++    for (NSView *subview in view->_exportedSubviews)
++    {
++        [subview setFrame:NSRectFromCGRect(local)];
++        [[subview layer] setContentsScale:retina_on ? 2.0 : 1.0];
++        [[subview layer] setAnchorPoint:CGPointMake(0, 0)];
++        [[subview layer] setBounds:local];
++        [[subview layer] setPosition:CGPointMake(0, 0)];
++        if ([[subview layer] superlayer] != container)
++            [container addSublayer:[subview layer]];
++    }
++}
++
++void *macdrv_export_view_layer(WineContentView *view, CGRect bounds, unsigned int *context_id)
++{
++@autoreleasepool
++{
++    __block CAContext *context = nil;
++
++    if (!view) return NULL;
++    OnMainThread(^{
++        CALayer *container = [[CALayer alloc] init];
++
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [view removeFromSuperview];
++        [view setHidden:NO];
++        [container setAnchorPoint:CGPointMake(0, 0)];
++        [container setContentsScale:retina_on ? 2.0 : 1.0];
++        view->_exportContainer = container;
++        view->_exportedSubviews = [[NSMutableArray alloc] init];
++        for (NSView *subview in [[[view subviews] copy] autorelease])
++        {
++            if (![[subview layer] isKindOfClass:[CAMetalLayer class]]) continue;
++            [view->_exportedSubviews addObject:subview];
++            [subview removeFromSuperview];
++        }
++        resize_exported_view(view, bounds);
++        context = [[CAContext contextWithCGSConnection:CGSMainConnectionID()
++                                               options:[NSDictionary dictionary]] retain];
++        [context setLayer:container];
++        [CATransaction commit];
++    });
++    if (!context) return NULL;
++    *context_id = [context contextId];
++    if (!*context_id)
++    {
++        [context release];
++        return NULL;
++    }
++    return context;
++}
++}
++
++void macdrv_release_exported_layer(void *context)
++{
++    CAContext *ctx = context;
++    OnMainThreadAsync(^{
++        [ctx setLayer:nil];
++        [ctx release];
++    });
++}
++
++void macdrv_set_exported_view_bounds(WineContentView *view, CGRect bounds)
++{
++    OnMainThreadAsync(^{
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        resize_exported_view(view, bounds);
++        [CATransaction commit];
++    });
++}
++
++void macdrv_window_set_ca_layer_host_frame(WineWindow *window, unsigned int context_id, CGRect frame, bool hidden)
++{
++@autoreleasepool
++{
++    OnMainThread(^{
++        NSView* content_view = [window contentView];
++
++        if ([content_view isKindOfClass:[WineContentView class]])
++            [(WineContentView*)content_view setCALayerHostFrame:frame hidden:hidden forContextId:context_id];
++    });
++}
++}
++
+ void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id)
+ {
+ @autoreleasepool
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 89c498f..eca69a1 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -249,6 +249,10 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     struct client_surface   client;
+     WineContentView        *cocoa_view;
+     WineMetalSwapChain_id   metal_swapchain;
++    void                   *remote_context;
++    unsigned int            remote_context_id;
++    RECT                    remote_rect;
++    int                     remote_visible;
+ };
+ 
+ extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 5157b38..896dd53 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -507,6 +507,12 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+ extern WineMetalSwapChain_id macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds);
+ extern CAMetalLayer *macdrv_swapchain_get_layer(WineMetalSwapChain_id swapchain);
+ extern void macdrv_destroy_swapchain(WineMetalSwapChain_id swapchain);
++extern unsigned int macdrv_swapchain_get_context_id(WineMetalSwapChain_id swapchain);
++extern void macdrv_swapchain_set_bounds(WineMetalSwapChain_id swapchain, CGRect bounds);
++extern void *macdrv_export_view_layer(WineContentView *view, CGRect bounds, unsigned int *context_id);
++extern void macdrv_release_exported_layer(void *context);
++extern void macdrv_set_exported_view_bounds(WineContentView *view, CGRect bounds);
++extern void macdrv_window_set_ca_layer_host_frame(WineWindow *window, unsigned int context_id, CGRect frame, bool hidden);
+ extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+ extern void macdrv_window_release_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+ extern void macdrv_create_remote_layer(void* hwnd, unsigned int context_id);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 552971f..d273a33 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1069,6 +1069,11 @@ static void macdrv_client_surface_destroy(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
++    if (surface->remote_context)
++    {
++        macdrv_release_remote_layer(client->hwnd, surface->remote_context_id);
++        macdrv_release_exported_layer(surface->remote_context);
++    }
+     if (surface->metal_swapchain) macdrv_destroy_swapchain(surface->metal_swapchain);
+ }
+ 
+@@ -1093,6 +1098,18 @@ static void macdrv_client_surface_detach(struct client_surface *client)
+     }
+ }
+ 
++static BOOL is_child_visible_in_root(HWND hwnd)
++{
++    HWND root = NtUserGetAncestor(hwnd, GA_ROOT);
++
++    while (hwnd && hwnd != root)
++    {
++        if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE)) return FALSE;
++        hwnd = NtUserGetAncestor(hwnd, GA_PARENT);
++    }
++    return TRUE;
++}
++
+ static void macdrv_client_surface_update(struct client_surface *client)
+ {
+     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+@@ -1101,7 +1118,42 @@ static void macdrv_client_surface_update(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
+-    if (!(data = get_win_data(toplevel))) return;
++    if (!(data = get_win_data(toplevel)))
++    {
++        unsigned int context_id;
++        BOOL visible;
++        RECT rect;
++
++        if (!surface->metal_swapchain || toplevel == hwnd) return;
++        if (!NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return;
++        NtUserMapWindowPoints(hwnd, 0, (POINT *)&rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
++        visible = is_child_visible_in_root(hwnd);
++        if (surface->remote_context_id && EqualRect(&rect, &surface->remote_rect) &&
++            visible == surface->remote_visible) return;
++        surface->remote_rect = rect;
++        surface->remote_visible = visible;
++        OffsetRect(&rect, -rect.left, -rect.top);
++
++        if ((context_id = macdrv_swapchain_get_context_id(surface->metal_swapchain)))
++        {
++            surface->remote_context_id = context_id;
++            macdrv_swapchain_set_bounds(surface->metal_swapchain, cgrect_from_rect(rect));
++        }
++        else
++        {
++            if (!surface->remote_context)
++            {
++                surface->remote_context = macdrv_export_view_layer(surface->cocoa_view, cgrect_from_rect(rect),
++                                                                   &surface->remote_context_id);
++                TRACE("exported layer of %p, context_id %u\n", hwnd, surface->remote_context_id);
++            }
++            else macdrv_set_exported_view_bounds(surface->cocoa_view, cgrect_from_rect(rect));
++            if (!surface->remote_context) return;
++            context_id = surface->remote_context_id;
++        }
++        macdrv_create_remote_layer(hwnd, context_id);
++        return;
++    }
+     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
+     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+     release_win_data(data);
+@@ -1158,12 +1210,13 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
+ 
+ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface)
+ {
+-    HWND hwnd = surface->client.hwnd;
++    HWND hwnd = surface->client.hwnd, root = NtUserGetAncestor(hwnd, GA_ROOT);
+     struct macdrv_win_data *data;
+ 
+     if (surface->metal_swapchain) return true;
+ 
+-    if ((data = get_win_data(hwnd)))
++    TRACE("hwnd %p root %p\n", hwnd, root);
++    if ((data = get_win_data(root ? root : hwnd)))
+     {
+         release_win_data(data);
+         surface->metal_swapchain = macdrv_create_view_swapchain(surface->cocoa_view);
+@@ -1172,12 +1225,6 @@ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface
+     {
+         RECT rect;
+ 
+-        if (NtUserGetAncestor(hwnd, GA_ROOT) != hwnd)
+-        {
+-            FIXME("Cross-process child window Metal swapchains are not implemented\n");
+-            return false;
+-        }
+-
+         if (!NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return false;
+         surface->metal_swapchain = macdrv_create_offscreen_swapchain(hwnd, cgrect_from_rect(rect));
+     }
+@@ -1529,6 +1576,21 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
+ /**********************************************************************
+  *              WindowMessage   (MACDRV.@)
+  */
++static void set_remote_layer_frame(struct macdrv_win_data *data, HWND child, unsigned int context_id)
++{
++    UINT dpi = NtUserGetWinMonitorDpi(child, MDT_RAW_DPI);
++    BOOL visible;
++    RECT rect;
++
++    if (!NtUserGetClientRect(child, &rect, dpi)) return;
++    NtUserMapWindowPoints(child, 0, (POINT *)&rect, 2, dpi);
++    OffsetRect(&rect, -data->rects.visible.left, -data->rects.visible.top);
++    visible = is_child_visible_in_root(child);
++    TRACE("child %p context_id %u frame %s visible %d\n", child, context_id, wine_dbgstr_rect(&rect), visible);
++    macdrv_window_set_ca_layer_host_frame(data->cocoa_window, context_id, cgrect_mac_from_win(cgrect_from_rect(rect)), !visible);
++}
++
++
+ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
+     struct macdrv_win_data *data;
+@@ -1551,8 +1613,12 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_MACDRV_CREATE_REMOTE_LAYER:
+         if ((data = get_win_data(hwnd)))
+         {
+-            TRACE("WM_MACDRV_CREATE_REMOTE_LAYER context_id %u\n", (unsigned int)lp);
+-            if (data->cocoa_window) macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
++            TRACE("WM_MACDRV_CREATE_REMOTE_LAYER root %p context_id %u source %p client_view %p\n", hwnd, (unsigned int)lp, (HWND)wp, data->client_view);
++            if (data->cocoa_window)
++            {
++                macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
++                if (wp && (HWND)wp != hwnd) set_remote_layer_frame(data, (HWND)wp, (unsigned int)lp);
++            }
+             release_win_data(data);
+         }
+         return 0;
+@@ -1573,13 +1639,15 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ 
+ void macdrv_create_remote_layer(void* hwnd_ptr, unsigned int context_id)
+ {
+-    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_CREATE_REMOTE_LAYER, 0, context_id);
++    HWND hwnd = hwnd_ptr, root = NtUserGetAncestor(hwnd, GA_ROOT);
++    NtUserPostMessage(root ? root : hwnd, WM_MACDRV_CREATE_REMOTE_LAYER, (WPARAM)hwnd, context_id);
+ }
+ 
+ 
+ void macdrv_release_remote_layer(void* hwnd_ptr, unsigned int context_id)
+ {
+-    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_RELEASE_REMOTE_LAYER, 0, context_id);
++    HWND hwnd = hwnd_ptr, root = NtUserGetAncestor(hwnd, GA_ROOT);
++    NtUserPostMessage(root ? root : hwnd, WM_MACDRV_RELEASE_REMOTE_LAYER, (WPARAM)hwnd, context_id);
+ }
+ 
+ 

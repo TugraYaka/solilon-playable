@@ -1,0 +1,1044 @@
+diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+index b2f87ce..708834a 100644
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -21,6 +21,7 @@ SOURCES = \
+ 	cocoa_cursorclipping.m \
+ 	cocoa_display.m \
+ 	cocoa_event.m \
++	cocoa_filepanel.m \
+ 	cocoa_icon_utils.m \
+ 	cocoa_main.m \
+ 	cocoa_opengl.m \
+@@ -41,4 +42,5 @@ SOURCES = \
+ 	systray.c \
+ 	vulkan.c \
+ 	window.c \
++	winemac.drv.spec \
+ 	winemac.rc
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index ffb7c6a..32bfeca 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -34,6 +34,20 @@
+ #import "cocoa_opengl.h"
+ #import "d3dmetal_objc.h" /* CW HACK 22435 */
+ 
++typedef uint32_t CAContextID;
++typedef int CGSConnectionID;
++extern CGSConnectionID CGSMainConnectionID(void);
++
++@interface CAContext : NSObject
+++ (id) contextWithCGSConnection:(CGSConnectionID)connection options:(NSDictionary*)options;
++@property(readonly) CAContextID contextId;
++@property(retain) CALayer *layer;
++@end
++
++@interface CALayerHost : CALayer
++- (void) setContextId:(CAContextID)contextId;
++@end
++
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+ 
+@@ -377,6 +391,10 @@ @interface WineContentView : WineBaseView <NSTextInputClient, NSViewLayerContent
+     WineMetalView *_metalView;
+ 
+ @public void *d3dmetal_client_surface;   /* CW HACK 22435 */
++    NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
++@public
++    CALayer *_exportContainer;
++    NSMutableArray *_exportedSubviews;
+ }
+ 
+ @property (readonly, nonatomic) BOOL everHadGLContext;
+@@ -985,7 +1003,7 @@ - (CALayer*) makeBackingLayer
+         CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
+         layer.device = _device;
+         layer.framebufferOnly = YES;
+-        layer.magnificationFilter = kCAFilterNearest;
++        layer.magnificationFilter = kCAFilterLinear;
+         layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+         layer.contentsScale = retina_on ? 2.0 : 1.0;
+         return layer;
+@@ -4207,3 +4225,167 @@ void macdrv_clear_ime_text(void)
+             [[window contentView] clearMarkedText];
+     });
+ }
++
++
++@interface WineContentView (RemoteLayers)
++- (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
++- (void) removeCALayerHostView:(CAContextID)contextId;
++- (void) setCALayerHostFrame:(CGRect)frame hidden:(BOOL)hidden forContextId:(CAContextID)contextId;
++@end
++
++@implementation WineContentView (RemoteLayers)
++
++    - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
++    {
++        CALayerHost *host;
++
++        if (!_caLayerHosts) _caLayerHosts = [[NSMutableDictionary alloc] init];
++        if ([_caLayerHosts objectForKey:@(contextId)]) return;
++        [self setWantsLayer:YES];
++        host = [CALayerHost layer];
++        [host setContextId:contextId];
++        host.magnificationFilter = kCAFilterLinear;
++        host.contentsScale = retina_on ? 2.0 : 1.0;
++        host.frame = self.layer.bounds;
++        host.zPosition = 1;
++        [self.layer addSublayer:host];
++        [_caLayerHosts setObject:host forKey:@(contextId)];
++    }
++
++    - (void) removeCALayerHostView:(CAContextID)contextId
++    {
++        NSNumber *key = @(contextId);
++        [[_caLayerHosts objectForKey:key] removeFromSuperlayer];
++        [_caLayerHosts removeObjectForKey:key];
++    }
++
++    - (void) setCALayerHostFrame:(CGRect)frame hidden:(BOOL)hidden forContextId:(CAContextID)contextId
++    {
++        CALayerHost *host = [_caLayerHosts objectForKey:@(contextId)];
++        if (!host) return;
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        host.contentsScale = retina_on ? 2.0 : 1.0;
++        host.frame = frame;
++        host.hidden = hidden;
++        [CATransaction commit];
++    }
++
++@end
++
++void macdrv_window_create_ca_layer_host_view(macdrv_window w, unsigned int context_id)
++{
++    WineWindow *window = (WineWindow *)w;
++    OnMainThread(^{
++        NSView *content_view = [window contentView];
++        if ([content_view isKindOfClass:[WineContentView class]])
++            [(WineContentView *)content_view addCALayerHostViewWithContextId:context_id];
++    });
++}
++
++void macdrv_window_release_ca_layer_host_view(macdrv_window w, unsigned int context_id)
++{
++    WineWindow *window = (WineWindow *)w;
++    OnMainThread(^{
++        NSView *content_view = [window contentView];
++        if ([content_view isKindOfClass:[WineContentView class]])
++            [(WineContentView *)content_view removeCALayerHostView:context_id];
++    });
++}
++
++void macdrv_window_set_ca_layer_host_frame(macdrv_window w, unsigned int context_id, CGRect frame, int hidden)
++{
++    WineWindow *window = (WineWindow *)w;
++    OnMainThread(^{
++        NSView *content_view = [window contentView];
++        if ([content_view isKindOfClass:[WineContentView class]])
++            [(WineContentView *)content_view setCALayerHostFrame:frame hidden:hidden forContextId:context_id];
++    });
++}
++
++static void resize_exported_view(WineContentView *view, CGRect bounds)
++{
++    CGRect rect = cgrect_mac_from_win(bounds);
++    CGRect local = CGRectMake(0, 0, rect.size.width, rect.size.height);
++    CALayer *container = view->_exportContainer;
++
++    for (NSView *subview in [[[view subviews] copy] autorelease])
++    {
++        if (![[subview layer] isKindOfClass:[CAMetalLayer class]]) continue;
++        [view->_exportedSubviews addObject:subview];
++        [subview removeFromSuperview];
++    }
++
++    [view setFrame:NSRectFromCGRect(local)];
++    [container setContentsScale:retina_on ? 2.0 : 1.0];
++    [container setBounds:local];
++    [container setPosition:CGPointMake(0, 0)];
++    for (NSView *subview in view->_exportedSubviews)
++    {
++        CALayer *layer = [subview layer];
++        [subview setFrame:NSRectFromCGRect(local)];
++        [layer setContentsScale:retina_on ? 2.0 : 1.0];
++        [layer setAnchorPoint:CGPointMake(0, 0)];
++        [layer setBounds:local];
++        [layer setPosition:CGPointMake(0, 0)];
++        if ([layer superlayer] != container) [container addSublayer:layer];
++    }
++}
++
++void *macdrv_export_view_layer(macdrv_view v, CGRect bounds, unsigned int *context_id)
++{
++@autoreleasepool
++{
++    WineContentView *view = (WineContentView *)v;
++    __block CAContext *context = nil;
++
++    if (!view) return NULL;
++    OnMainThread(^{
++        CALayer *container = [[CALayer alloc] init];
++
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [view removeFromSuperview];
++        [view setHidden:NO];
++        [container setAnchorPoint:CGPointMake(0, 0)];
++        [container setName:@"WineExportedLayer"];
++        [container setHidden:YES];
++        view->_exportContainer = container;
++        view->_exportedSubviews = [[NSMutableArray alloc] init];
++        resize_exported_view(view, bounds);
++        context = [[CAContext contextWithCGSConnection:CGSMainConnectionID()
++                                               options:[NSDictionary dictionary]] retain];
++        [context setLayer:container];
++        [CATransaction commit];
++    });
++    if (!context) return NULL;
++    *context_id = [context contextId];
++    if (!*context_id)
++    {
++        [context release];
++        return NULL;
++    }
++    return context;
++}
++}
++
++void macdrv_release_exported_layer(void *context)
++{
++    CAContext *ctx = context;
++    OnMainThreadAsync(^{
++        [ctx setLayer:nil];
++        [ctx release];
++    });
++}
++
++void macdrv_set_exported_view_bounds(macdrv_view v, CGRect bounds)
++{
++    WineContentView *view = (WineContentView *)v;
++    OnMainThreadAsync(^{
++        if (!view->_exportContainer) return;
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        resize_exported_view(view, bounds);
++        [CATransaction commit];
++    });
++}
+diff --git a/dlls/winemac.drv/d3dmetal.c b/dlls/winemac.drv/d3dmetal.c
+index b003607..cf14703 100644
+--- a/dlls/winemac.drv/d3dmetal.c
++++ b/dlls/winemac.drv/d3dmetal.c
+@@ -115,8 +115,28 @@ static struct d3dmetal_macdrv_win_data *my_get_win_data(HWND hwnd)
+     data = get_win_data(hwnd);
+     if (!data)
+     {
+-        client_surface_release((struct client_surface *)client_surface);
+-        return NULL;
++        static CFMutableArrayRef foreign_surfaces;
++        UINT dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
++
++        if (!client_surface) return NULL;
++        if (!foreign_surfaces)
++        {
++            static const CFArrayCallBacks callbacks = { .release = cf_client_surface_release };
++            foreign_surfaces = CFArrayCreateMutable(NULL, 0, &callbacks);
++        }
++        macdrv_set_view_d3dmetal_client_surface(client_surface->cocoa_view, &client_surface->client);
++        CFArrayAppendValue(foreign_surfaces, client_surface);
++
++        d3dm_data = calloc(1, sizeof(*d3dm_data));
++        d3dm_data->hwnd = hwnd;
++        d3dm_data->client_cocoa_view = client_surface->cocoa_view;
++        NtUserGetWindowRect(hwnd, &d3dm_data->window_rect, dpi);
++        NtUserGetClientRect(hwnd, &d3dm_data->client_rect, dpi);
++        NtUserMapWindowPoints(hwnd, 0, (POINT *)&d3dm_data->client_rect, 2, dpi);
++        d3dm_data->whole_rect = d3dm_data->window_rect;
++        d3dm_data->on_screen = 1;
++        TRACE("foreign window %p, client view %p\n", hwnd, client_surface->cocoa_view);
++        return d3dm_data;
+     }
+ 
+     macdrv_set_view_d3dmetal_client_surface(client_surface->cocoa_view, &client_surface->client);
+@@ -160,7 +180,7 @@ static void my_release_win_data(struct d3dmetal_macdrv_win_data *data)
+     if (!data)
+         return;
+ 
+-    release_win_data(data->padding[0]);
++    if (data->padding[0]) release_win_data(data->padding[0]);
+     free(data);
+ }
+ 
+@@ -184,8 +204,14 @@ static void my_macdrv_release_metal_device(macdrv_metal_device d)
+ 
+ static macdrv_metal_view my_macdrv_view_create_metal_view(macdrv_view v, macdrv_metal_device d)
+ {
++    macdrv_metal_view view;
++    struct client_surface *client;
++
+     TRACE("macdrv_view_create_metal_view %p %p\n", v, d);
+-    return macdrv_view_create_metal_view(v, d);
++    view = macdrv_view_create_metal_view(v, d);
++    if (view && (client = macdrv_get_view_d3dmetal_client_surface(v)))
++        macdrv_client_surface_reexport(impl_from_client_surface(client));
++    return view;
+ }
+ 
+ static macdrv_metal_layer my_macdrv_view_get_metal_layer(macdrv_metal_view v)
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+index 9b4a054..08c89fa 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -35,13 +35,132 @@
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+ 
++#include <pthread.h>
++#include <pthread/qos.h>
++#include <stdio.h>
++#include <time.h>
++
++/* Appends per-second FPS samples to $PLAYABLE_LOG_DIR/fps-<date>-<exe>.csv for game processes. */
++static void record_frame(void)
++{
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static int state = -1;
++    static FILE *file;
++    static double start, last, worst;
++    static unsigned int frames;
++    struct timespec ts;
++    double now;
++
++    if (!state) return;
++    pthread_mutex_lock(&lock);
++    if (state == -1)
++    {
++        const char *dir = getenv("PLAYABLE_LOG_DIR"), *name = getenv("PLAYABLE_PROCESS_NAME");
++        char path[1024];
++        time_t t = time(NULL);
++        struct tm tm;
++
++        state = 0;
++        localtime_r(&t, &tm);
++        if (dir && name && getenv("PLAYABLE_FPS_LOG"))
++        {
++            snprintf(path, sizeof(path), "%s/fps-%04d%02d%02d-%02d%02d%02d-%s.csv", dir, tm.tm_year + 1900,
++                     tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, name);
++            if ((file = fopen(path, "w")))
++            {
++                fprintf(file, "time,fps,worst_frame_ms\n");
++                state = 1;
++            }
++        }
++    }
++    if (state == 1)
++    {
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        now = ts.tv_sec + ts.tv_nsec / 1e9;
++        if (!start) start = last = now;
++        if (now - last > worst) worst = now - last;
++        last = now;
++        frames++;
++        if (now - start >= 1.0)
++        {
++            fprintf(file, "%ld,%.1f,%.1f\n", (long)time(NULL), frames / (now - start), worst * 1000.0);
++            fflush(file);
++            start = now;
++            frames = 0;
++            worst = 0;
++        }
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++static BOOL metal_tune_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled == -1)
++    {
++        const char *value = getenv("PLAYABLE_METAL_TUNE");
++        enabled = getenv("PLAYABLE_FPS_LOG") && (!value || strcmp(value, "0"));
++    }
++    return enabled;
++}
++
++static void log_layer_config(CAMetalLayer *layer)
++{
++    static int logged;
++    CGSize size = layer.drawableSize;
++
++    if (logged++ || !getenv("PLAYABLE_FPS_LOG")) return;
++    fprintf(stderr, "playable: metal layer drawables %lu sync %d opaque %d timeout %d framebufferOnly %d "
++            "drawable %.0fx%.0f bounds %.0fx%.0f scale %.1f tune %d qos %#x\n", (unsigned long)layer.maximumDrawableCount,
++            layer.displaySyncEnabled, layer.opaque, layer.allowsNextDrawableTimeout, layer.framebufferOnly,
++            size.width, size.height, layer.bounds.size.width, layer.bounds.size.height, layer.contentsScale,
++            metal_tune_enabled(), qos_class_self());
++}
++
+ @implementation WineMetalLayer
+ 
++    - (void) setMaximumDrawableCount:(NSUInteger)count
++    {
++        if (getenv("PLAYABLE_FPS_LOG")) fprintf(stderr, "playable: requested maximumDrawableCount %lu\n", (unsigned long)count);
++        [super setMaximumDrawableCount:metal_tune_enabled() ? 3 : count];
++    }
++
++    - (void) setAllowsNextDrawableTimeout:(BOOL)allow
++    {
++        [super setAllowsNextDrawableTimeout:metal_tune_enabled() ? NO : allow];
++    }
++
++    - (void) setDisplaySyncEnabled:(BOOL)enabled
++    {
++        if (getenv("PLAYABLE_FPS_LOG")) fprintf(stderr, "playable: requested displaySyncEnabled %d\n", enabled);
++        [super setDisplaySyncEnabled:enabled];
++    }
++
++
+     /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
+      * called for the corresponding client_surface.
+      */
+     - (id<CAMetalDrawable>) nextDrawable
+     {
++        CALayer *container = self.superlayer;
++
++        record_frame();
++        if (metal_tune_enabled() && (self.maximumDrawableCount != 3 || self.allowsNextDrawableTimeout))
++        {
++            [super setMaximumDrawableCount:3];
++            [super setAllowsNextDrawableTimeout:NO];
++        }
++        log_layer_config(self);
++        if (container.hidden && [container.name isEqualToString:@"WineExportedLayer"])
++        {
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++                [CATransaction begin];
++                [CATransaction setDisableActions:YES];
++                container.hidden = NO;
++                [CATransaction commit];
++            });
++        }
++
+         /* CAMetalLayer's delegate is the WineMetalView that contains it (seems like that's always true
+          * for an NSView backing layer).
+          * That WineMetalView's parent is the client_surface->cocoa_view WineContentView, it has the
+diff --git a/dlls/winemac.drv/dllmain.c b/dlls/winemac.drv/dllmain.c
+index 2d15f12..41f5624 100644
+--- a/dlls/winemac.drv/dllmain.c
++++ b/dlls/winemac.drv/dllmain.c
+@@ -19,10 +19,13 @@
+  */
+ 
+ #include <stdarg.h>
++#include <string.h>
++#include <wchar.h>
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winnls.h"
+ #include "ntgdi.h"
+ #include "macdrv_res.h"
+ #include "shellapi.h"
+@@ -114,6 +117,175 @@ static void quit_reply(int reply)
+ }
+ 
+ 
++static char *wide_to_utf8(const WCHAR *str)
++{
++    char *ret;
++    int len;
++
++    if (!str || !*str) return NULL;
++    len = WideCharToMultiByte(CP_UTF8, 0, str, -1, NULL, 0, NULL, NULL);
++    if (!(ret = HeapAlloc(GetProcessHeap(), 0, len))) return NULL;
++    WideCharToMultiByte(CP_UTF8, 0, str, -1, ret, len, NULL, NULL);
++    return ret;
++}
++
++static char *unix_directory(const WCHAR *path)
++{
++    DWORD attr;
++    WCHAR *copy, *slash;
++    char *ret = NULL;
++
++    if (!path || !*path) return NULL;
++    attr = GetFileAttributesW(path);
++    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
++        return wine_get_unix_file_name(path);
++    if (!(copy = HeapAlloc(GetProcessHeap(), 0, (lstrlenW(path) + 1) * sizeof(WCHAR)))) return NULL;
++    lstrcpyW(copy, path);
++    if ((slash = wcsrchr(copy, '\\')) || (slash = wcsrchr(copy, '/')))
++    {
++        *slash = 0;
++        if (slash > copy && slash[-1] == ':') lstrcatW(copy, L"\\");
++        attr = GetFileAttributesW(copy);
++        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
++            ret = wine_get_unix_file_name(copy);
++    }
++    HeapFree(GetProcessHeap(), 0, copy);
++    return ret;
++}
++
++/***********************************************************************
++ *              macdrv_file_panel  (MACDRV.@)
++ *
++ * Shows a native Cocoa open/save panel. Returns 1 with a double-null
++ * terminated list of DOS paths in *result, 0 if cancelled, or -1 if the
++ * native panel is not available.
++ */
++int CDECL macdrv_file_panel(HWND owner, UINT flags, const WCHAR *title, const WCHAR *directory,
++                            const WCHAR *filename, const WCHAR *patterns, WCHAR **result)
++{
++    struct file_panel_begin_params begin = { 0 };
++    struct file_panel_poll_params poll = { 0 };
++    const WCHAR *name = NULL;
++    char *utitle, *udir = NULL, *uname = NULL, *upatterns, *buffer;
++    BOOL owner_disabled = FALSE, quit = FALSE;
++    int quit_code = 0, ret = -1;
++    NTSTATUS status;
++    WCHAR *out = NULL;
++    SIZE_T out_len = 0;
++    MSG msg;
++    char *p;
++
++    *result = NULL;
++
++    if (filename && *filename)
++    {
++        name = filename;
++        if (wcschr(filename, '\\') || wcschr(filename, '/') || wcschr(filename, ':'))
++        {
++            const WCHAR *slash = wcsrchr(filename, '\\');
++            const WCHAR *fslash = wcsrchr(filename, '/');
++            if (fslash > slash) slash = fslash;
++            udir = unix_directory(filename);
++            name = slash ? slash + 1 : wcschr(filename, ':') + 1;
++        }
++    }
++    if (!udir) udir = unix_directory(directory);
++    if (name && (wcschr(name, '*') || wcschr(name, '?'))) name = NULL;
++
++    utitle = wide_to_utf8(title);
++    uname = wide_to_utf8(name);
++    upatterns = wide_to_utf8(patterns);
++
++    begin.flags = flags;
++    begin.title = (UINT_PTR)utitle;
++    begin.directory = (UINT_PTR)udir;
++    begin.filename = (UINT_PTR)uname;
++    begin.patterns = (UINT_PTR)upatterns;
++    status = MACDRV_CALL(file_panel_begin, &begin);
++
++    HeapFree(GetProcessHeap(), 0, utitle);
++    HeapFree(GetProcessHeap(), 0, udir);
++    HeapFree(GetProcessHeap(), 0, uname);
++    HeapFree(GetProcessHeap(), 0, upatterns);
++    if (status) return -1;
++
++    if (owner) owner = GetAncestor(owner, GA_ROOT);
++    if (owner && IsWindowEnabled(owner))
++    {
++        EnableWindow(owner, FALSE);
++        owner_disabled = TRUE;
++    }
++
++    poll.size = 4096;
++    buffer = HeapAlloc(GetProcessHeap(), 0, poll.size);
++    for (;;)
++    {
++        poll.buffer = (UINT_PTR)buffer;
++        status = MACDRV_CALL(file_panel_poll, &poll);
++        if (status == STATUS_BUFFER_TOO_SMALL)
++        {
++            HeapFree(GetProcessHeap(), 0, buffer);
++            buffer = HeapAlloc(GetProcessHeap(), 0, poll.size);
++            continue;
++        }
++        if (status != STATUS_PENDING) break;
++
++        MsgWaitForMultipleObjectsEx(0, NULL, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++        while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE))
++        {
++            if (msg.message == WM_QUIT)
++            {
++                if (!quit) MACDRV_CALL(file_panel_cancel, NULL);
++                quit = TRUE;
++                quit_code = msg.wParam;
++                break;
++            }
++            TranslateMessage(&msg);
++            DispatchMessageW(&msg);
++        }
++    }
++
++    if (owner_disabled) EnableWindow(owner, TRUE);
++    if (owner) SetForegroundWindow(owner);
++    if (quit) PostQuitMessage(quit_code);
++
++    TRACE("panel status %#lx\n", (long)status);
++    if (status == STATUS_SUCCESS)
++    {
++        ret = 0;
++        for (p = buffer; *p; p += strlen(p) + 1)
++        {
++            WCHAR *dos = wine_get_dos_file_name(p), *grown;
++            SIZE_T len;
++
++            TRACE("%s -> %s\n", debugstr_a(p), debugstr_w(dos));
++            if (!dos) continue;
++            len = lstrlenW(dos) + 1;
++            grown = out ? HeapReAlloc(GetProcessHeap(), 0, out, (out_len + len + 1) * sizeof(WCHAR))
++                        : HeapAlloc(GetProcessHeap(), 0, (len + 1) * sizeof(WCHAR));
++            if (grown)
++            {
++                out = grown;
++                memcpy(out + out_len, dos, len * sizeof(WCHAR));
++                out_len += len;
++                out[out_len] = 0;
++            }
++            HeapFree(GetProcessHeap(), 0, dos);
++        }
++        if (out)
++        {
++            *result = out;
++            ret = 1;
++        }
++    }
++    else ret = 0;
++
++    HeapFree(GetProcessHeap(), 0, buffer);
++    TRACE("returning %d\n", ret);
++    return ret;
++}
++
++
+ static void CALLBACK quit_callback(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT result)
+ {
+     struct quit_info *qi = (struct quit_info*)data;
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 5735ff7..d3aa2dc 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -100,6 +100,9 @@ static inline RECT rect_from_cgrect(CGRect cgrect)
+ {
+     WM_MACDRV_SET_WIN_REGION = WM_WINE_FIRST_DRIVER_MSG,
+     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
++    WM_MACDRV_CREATE_REMOTE_LAYER,
++    WM_MACDRV_RELEASE_REMOTE_LAYER,
++    WM_MACDRV_UPDATE_REMOTE_LAYERS,
+ };
+ 
+ struct macdrv_thread_data
+@@ -197,6 +200,9 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
+ 
+     /* CW HACK 22435 */
+     CFMutableArrayRef   d3dmetal_client_surfaces;
++
++    struct remote_layer { HWND child; unsigned int context; } *remote_layers;
++    unsigned int        remote_layer_count;
+ };
+ 
+ struct macdrv_client_surface
+@@ -205,6 +211,10 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
+     macdrv_view           cocoa_view;
+     macdrv_metal_device   metal_device;
+     macdrv_metal_view     metal_view;
++    void                 *remote_context;
++    unsigned int          remote_context_id;
++    RECT                  remote_rect;
++    int                   remote_visible;
+ };
+ 
+ static inline struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client)
+@@ -213,6 +223,7 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
+ }
+ 
+ extern struct macdrv_client_surface *macdrv_client_surface_create(HWND hwnd);
++extern void macdrv_client_surface_reexport(struct macdrv_client_surface *surface);
+ 
+ extern struct macdrv_win_data *get_win_data(HWND hwnd);
+ extern void release_win_data(struct macdrv_win_data *data);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 477efe9..25801ec 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -222,6 +222,10 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ extern void macdrv_beep(void);
+ extern void macdrv_set_application_icon(CFArrayRef images, CFURLRef url /* CrossOver Hack 13440 */);
+ extern void macdrv_quit_reply(int reply);
++extern int macdrv_file_panel_begin(unsigned int flags, const char *title, const char *directory,
++                                   const char *filename, const char *patterns);
++extern int macdrv_file_panel_poll(char *buffer, unsigned int *size);
++extern void macdrv_file_panel_cancel(void);
+ extern bool macdrv_using_input_method(void);
+ extern void macdrv_set_mouse_capture_window(macdrv_window window);
+ extern void macdrv_set_cocoa_retina_mode(bool new_mode);
+@@ -551,6 +555,12 @@ extern void macdrv_order_cocoa_window(macdrv_window w, macdrv_window prev,
+ extern void macdrv_dispose_view(macdrv_view v);
+ extern void macdrv_set_view_frame(macdrv_view v, CGRect rect);
+ extern void macdrv_set_view_superview(macdrv_view v, macdrv_view s, macdrv_window w, macdrv_view p, macdrv_view n);
++extern void macdrv_window_create_ca_layer_host_view(macdrv_window w, unsigned int context_id);
++extern void macdrv_window_release_ca_layer_host_view(macdrv_window w, unsigned int context_id);
++extern void macdrv_window_set_ca_layer_host_frame(macdrv_window w, unsigned int context_id, CGRect frame, int hidden);
++extern void *macdrv_export_view_layer(macdrv_view v, CGRect bounds, unsigned int *context_id);
++extern void macdrv_release_exported_layer(void *context);
++extern void macdrv_set_exported_view_bounds(macdrv_view v, CGRect bounds);
+ extern void macdrv_set_view_hidden(macdrv_view v, bool hidden);
+ extern void macdrv_add_view_opengl_context(macdrv_view v, macdrv_opengl_context c);
+ extern void macdrv_remove_view_opengl_context(macdrv_view v, macdrv_opengl_context c);
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 56e7a77..de08ef2 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -60,6 +60,7 @@ bool use_precise_scrolling = true;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+ bool enable_app_nap = false;
++static bool native_file_dialogs = true;
+ 
+ UINT64 app_icon_callback = 0;
+ UINT64 app_quit_request_callback = 0;
+@@ -389,6 +390,9 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "EnableAppNap", buffer, sizeof(buffer)))
+         enable_app_nap = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "NativeFileDialogs", buffer, sizeof(buffer)))
++        native_file_dialogs = IS_OPTION_TRUE(buffer[0]);
++
+     /* Don't use appkey.  The DPI and monitor sizes should be consistent for all
+        processes in the prefix. */
+     if (!get_config_key(hkey, NULL, "RetinaMode", buffer, sizeof(buffer)))
+@@ -641,11 +645,47 @@ static NTSTATUS macdrv_quit_result(void *arg)
+     return 0;
+ }
+ 
++static NTSTATUS macdrv_file_panel_begin_call(void *arg)
++{
++    struct file_panel_begin_params *params = arg;
++    if (!native_file_dialogs) return STATUS_NOT_SUPPORTED;
++    if (macdrv_file_panel_begin(params->flags, (const char *)(UINT_PTR)params->title,
++                                (const char *)(UINT_PTR)params->directory,
++                                (const char *)(UINT_PTR)params->filename,
++                                (const char *)(UINT_PTR)params->patterns))
++        return STATUS_DEVICE_BUSY;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS macdrv_file_panel_poll_call(void *arg)
++{
++    struct file_panel_poll_params *params = arg;
++    unsigned int size = params->size;
++    int ret = macdrv_file_panel_poll((char *)(UINT_PTR)params->buffer, &size);
++    params->size = size;
++    switch (ret)
++    {
++    case 0: return STATUS_SUCCESS;
++    case 1: return STATUS_PENDING;
++    case -2: return STATUS_BUFFER_TOO_SMALL;
++    default: return STATUS_CANCELLED;
++    }
++}
++
++static NTSTATUS macdrv_file_panel_cancel_call(void *arg)
++{
++    macdrv_file_panel_cancel();
++    return STATUS_SUCCESS;
++}
++
+ 
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     macdrv_init,
+     macdrv_quit_result,
++    macdrv_file_panel_begin_call,
++    macdrv_file_panel_poll_call,
++    macdrv_file_panel_cancel_call,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -678,6 +718,9 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+     wow64_init,
+     macdrv_quit_result,
++    macdrv_file_panel_begin_call,
++    macdrv_file_panel_poll_call,
++    macdrv_file_panel_cancel_call,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+diff --git a/dlls/winemac.drv/macdrv_res.h b/dlls/winemac.drv/macdrv_res.h
+index 865d70e..d64190c 100644
+--- a/dlls/winemac.drv/macdrv_res.h
++++ b/dlls/winemac.drv/macdrv_res.h
+@@ -38,4 +38,9 @@
+ #define STRING_MENU_ITEM_BRING_ALL_TO_FRONT     0x114
+ 
+ 
++#define MACDRV_FILE_PANEL_SAVE     0x1
++#define MACDRV_FILE_PANEL_FOLDERS  0x2
++#define MACDRV_FILE_PANEL_MULTI    0x4
++#define MACDRV_FILE_PANEL_FILES    0x8
++
+ #endif
+diff --git a/dlls/winemac.drv/unixlib.h b/dlls/winemac.drv/unixlib.h
+index 211b5a4..8be2d2d 100644
+--- a/dlls/winemac.drv/unixlib.h
++++ b/dlls/winemac.drv/unixlib.h
+@@ -23,6 +23,9 @@
+ {
+     unix_init,
+     unix_quit_result,
++    unix_file_panel_begin,
++    unix_file_panel_poll,
++    unix_file_panel_cancel,
+     unix_funcs_count
+ };
+ 
+@@ -52,6 +55,25 @@
+     int result;
+ };
+ 
++/* macdrv_file_panel_begin params */
++struct file_panel_begin_params
++{
++    UINT64 title;
++    UINT64 directory;
++    UINT64 filename;
++    UINT64 patterns;
++    UINT32 flags;
++    UINT32 pad;
++};
++
++/* macdrv_file_panel_poll params */
++struct file_panel_poll_params
++{
++    UINT64 buffer;
++    UINT32 size;
++    UINT32 pad;
++};
++
+ /* macdrv_app_icon result */
+ struct app_icon_entry
+ {
+diff --git a/dlls/winemac.drv/vulkan.c b/dlls/winemac.drv/vulkan.c
+index d146a45..a69e8d0 100644
+--- a/dlls/winemac.drv/vulkan.c
++++ b/dlls/winemac.drv/vulkan.c
+@@ -54,6 +54,7 @@ static VkResult macdrv_vulkan_surface_create(HWND hwnd, const struct vulkan_inst
+     if (!(surface = macdrv_client_surface_create(hwnd))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     if (!(surface->metal_device = macdrv_create_metal_device())) goto err;
+     if (!(surface->metal_view = macdrv_view_create_metal_view(surface->cocoa_view, surface->metal_device))) goto err;
++    macdrv_client_surface_reexport(surface);
+ 
+     if (instance->p_vkCreateMetalSurfaceEXT)
+     {
+@@ -116,6 +117,9 @@ static void macdrv_map_instance_extensions(struct vulkan_instance_extensions *ex
+ 
+ static void macdrv_map_device_extensions(struct vulkan_device_extensions *extensions)
+ {
++    /* Metal drawables don't preserve their contents between presents, so
++     * partial presents leave stale regions on screen. */
++    extensions->has_VK_KHR_incremental_present = 0;
+ }
+ 
+ static const struct vulkan_driver_funcs macdrv_vulkan_driver_funcs =
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 741f7fd..51e9ca0 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1140,12 +1140,65 @@ static void perform_window_command(HWND hwnd, unsigned int style_any, unsigned i
+     NtUserPostMessage(hwnd, WM_SYSCOMMAND, command, 0);
+ }
+ 
++static void post_remote_layer(HWND hwnd, UINT msg, unsigned int context_id)
++{
++    HWND root = NtUserGetAncestor(hwnd, GA_ROOT);
++    NtUserPostMessage(root ? root : hwnd, msg, (WPARAM)hwnd, context_id);
++}
++
++static BOOL is_child_visible_in_root(HWND hwnd)
++{
++    HWND root = NtUserGetAncestor(hwnd, GA_ROOT);
++
++    while (hwnd && hwnd != root)
++    {
++        if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE)) return FALSE;
++        hwnd = NtUserGetAncestor(hwnd, GA_PARENT);
++    }
++    return TRUE;
++}
++
++static void update_remote_layer(struct macdrv_win_data *data, HWND child, unsigned int context)
++{
++    UINT dpi = NtUserGetWinMonitorDpi(child, MDT_RAW_DPI);
++    RECT rect;
++
++    if (!NtUserGetClientRect(child, &rect, dpi))
++    {
++        macdrv_window_set_ca_layer_host_frame(data->cocoa_window, context, CGRectZero, TRUE);
++        return;
++    }
++    NtUserMapWindowPoints(child, 0, (POINT *)&rect, 2, dpi);
++    OffsetRect(&rect, -data->rects.visible.left, -data->rects.visible.top);
++    TRACE("host %p child %p context %u %s\n", data->hwnd, child, context, wine_dbgstr_rect(&rect));
++    macdrv_window_set_ca_layer_host_frame(data->cocoa_window, context, cgrect_mac_from_win(cgrect_from_rect(rect)),
++                                          !is_child_visible_in_root(child));
++}
++
++static void post_remote_layers_update(HWND hwnd)
++{
++    HWND root = NtUserGetAncestor(hwnd, GA_ROOT);
++    struct macdrv_win_data *data;
++    BOOL post = FALSE;
++
++    if (!root || root == hwnd || !(data = get_win_data(root))) return;
++    post = data->remote_layer_count != 0;
++    release_win_data(data);
++    if (post) NtUserPostMessage(root, WM_MACDRV_UPDATE_REMOTE_LAYERS, 0, 0);
++}
++
+ static void macdrv_client_surface_destroy(struct client_surface *client)
+ {
+     struct macdrv_client_surface *surface = impl_from_client_surface(client);
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
++    if (surface->remote_context)
++    {
++        post_remote_layer(client->hwnd, WM_MACDRV_RELEASE_REMOTE_LAYER, surface->remote_context_id);
++        macdrv_release_exported_layer(surface->remote_context);
++    }
++
+     if (surface->metal_view) macdrv_view_release_metal_view(surface->metal_view);
+     if (surface->metal_device) macdrv_release_metal_device(surface->metal_device);
+ }
+@@ -1183,7 +1236,30 @@ static void macdrv_client_surface_update(struct client_surface *client)
+     NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
+     NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, NtUserGetWinMonitorDpi(toplevel, MDT_RAW_DPI));
+ 
+-    if (!(data = get_win_data(toplevel))) return;
++    if (!(data = get_win_data(toplevel)))
++    {
++        RECT screen;
++        BOOL visible;
++
++        if (toplevel == hwnd || !surface->cocoa_view) return;
++        if (!NtUserGetClientRect(hwnd, &screen, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return;
++        NtUserMapWindowPoints(hwnd, 0, (POINT *)&screen, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
++        visible = is_child_visible_in_root(hwnd);
++        if (surface->remote_context && EqualRect(&screen, &surface->remote_rect) && visible == surface->remote_visible) return;
++        surface->remote_rect = screen;
++        surface->remote_visible = visible;
++        OffsetRect(&screen, -screen.left, -screen.top);
++        if (!surface->remote_context)
++        {
++            surface->remote_context = macdrv_export_view_layer(surface->cocoa_view, cgrect_from_rect(screen),
++                                                               &surface->remote_context_id);
++            TRACE("exported %p context %u\n", hwnd, surface->remote_context_id);
++            if (!surface->remote_context) return;
++        }
++        else macdrv_set_exported_view_bounds(surface->cocoa_view, cgrect_from_rect(screen));
++        post_remote_layer(hwnd, WM_MACDRV_CREATE_REMOTE_LAYER, surface->remote_context_id);
++        return;
++    }
+     OffsetRect(&rect, data->rects.client.left - data->rects.visible.left, data->rects.client.top - data->rects.visible.top);
+     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(rect));
+     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+@@ -1207,6 +1283,12 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
+     release_win_data(data);
+ }
+ 
++void macdrv_client_surface_reexport(struct macdrv_client_surface *surface)
++{
++    SetRectEmpty(&surface->remote_rect);
++    macdrv_client_surface_update(&surface->client);
++}
++
+ static const struct client_surface_funcs macdrv_client_surface_funcs =
+ {
+     .destroy = macdrv_client_surface_destroy,
+@@ -1335,6 +1417,7 @@ void macdrv_DestroyWindow(HWND hwnd)
+ 
+     /* CW HACK 22435 */
+     if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
++    free(data->remote_layers);
+ 
+     CFDictionaryRemoveValue(win_datas, hwnd);
+     release_win_data(data);
+@@ -1617,6 +1700,62 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+         activate_on_following_focus();
+         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
+         return 0;
++    case WM_MACDRV_CREATE_REMOTE_LAYER:
++        if ((data = get_win_data(hwnd)))
++        {
++            HWND child = (HWND)wp;
++            if (data->cocoa_window && child && child != hwnd)
++            {
++                unsigned int i;
++
++                macdrv_window_create_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
++                for (i = 0; i < data->remote_layer_count; i++)
++                    if (data->remote_layers[i].context == (unsigned int)lp) break;
++                if (i == data->remote_layer_count)
++                {
++                    struct remote_layer *layers = realloc(data->remote_layers, (i + 1) * sizeof(*layers));
++                    if (layers)
++                    {
++                        data->remote_layers = layers;
++                        data->remote_layer_count++;
++                    }
++                }
++                if (i < data->remote_layer_count)
++                {
++                    data->remote_layers[i].child = child;
++                    data->remote_layers[i].context = (unsigned int)lp;
++                }
++                update_remote_layer(data, child, (unsigned int)lp);
++            }
++            release_win_data(data);
++        }
++        return 0;
++    case WM_MACDRV_RELEASE_REMOTE_LAYER:
++        if ((data = get_win_data(hwnd)))
++        {
++            unsigned int i;
++
++            if (data->cocoa_window) macdrv_window_release_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
++            for (i = 0; i < data->remote_layer_count; i++)
++            {
++                if (data->remote_layers[i].context != (unsigned int)lp) continue;
++                data->remote_layers[i] = data->remote_layers[--data->remote_layer_count];
++                break;
++            }
++            release_win_data(data);
++        }
++        return 0;
++    case WM_MACDRV_UPDATE_REMOTE_LAYERS:
++        if ((data = get_win_data(hwnd)))
++        {
++            unsigned int i;
++
++            if (data->cocoa_window)
++                for (i = 0; i < data->remote_layer_count; i++)
++                    update_remote_layer(data, data->remote_layers[i].child, data->remote_layers[i].context);
++            release_win_data(data);
++        }
++        return 0;
+     }
+ 
+     FIXME("unrecognized window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (unsigned long)wp, lp);
+@@ -1682,6 +1821,8 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     struct window_rects old_rects;
+ 
++    post_remote_layers_update(hwnd);
++
+     if (!(data = get_win_data(hwnd))) return;
+ 
+     thread_data = macdrv_thread_data();

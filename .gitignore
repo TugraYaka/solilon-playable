@@ -1,0 +1,21 @@
+# Only the project's own sources are tracked. Everything else in this folder is local:
+# runtime/ (CrossOver build + Apple's D3DMetal, not redistributable), src/ (Wine/CrossOver
+# sources and build tree), prefixes/ (Wine prefixes with Steam logins), downloads/, logs/,
+# backups/, config/ and the built .app bundles.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/playable.sh
+!/launcher/
+/launcher/.build/
+!/patches/
+!/tools/
+/tools/*
+!/tools/*.swift
+!/tools/d3d11test/
+!/tools/d3d12test/
+!/tools/modetest/
+!/tools/xinputtest/
+*.exe
+.DS_Store

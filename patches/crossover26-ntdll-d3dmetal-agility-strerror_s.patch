@@ -1,0 +1,484 @@
+diff --git a/dlls/msvcrt/errno.c b/dlls/msvcrt/errno.c
+index 85752e5..07c0920 100644
+--- a/dlls/msvcrt/errno.c
++++ b/dlls/msvcrt/errno.c
+@@ -331,6 +331,30 @@ char* CDECL _strerror(const char* str)
+     return data->strerror_buffer;
+ }
+ 
++/*********************************************************************
++ *		_strerror_s (MSVCRT.@)
++ */
++int CDECL _strerror_s(char *buffer, size_t size, const char *str)
++{
++    int err;
++
++    if (!buffer || !size)
++    {
++        *_errno() = EINVAL;
++        return EINVAL;
++    }
++
++    err = *_errno();
++    if (err < 0 || err > MSVCRT__sys_nerr) err = MSVCRT__sys_nerr;
++
++    if (str && *str)
++        _snprintf( buffer, size, "%s: %s\n", str, MSVCRT__sys_errlist[err] );
++    else
++        _snprintf( buffer, size, "%s\n", MSVCRT__sys_errlist[err] );
++    buffer[size - 1] = 0;
++    return 0;
++}
++
+ /*********************************************************************
+  *		perror (MSVCRT.@)
+  */
+diff --git a/dlls/ntdll/env.c b/dlls/ntdll/env.c
+index dd4f9c2..2f4476b 100644
+--- a/dlls/ntdll/env.c
++++ b/dlls/ntdll/env.c
+@@ -673,6 +673,44 @@ void WINAPI RtlDestroyProcessParameters( RTL_USER_PROCESS_PARAMETERS *params )
+ }
+ 
+ 
++/* PLAYABLE_EXTRA_ARGS="app.exe=--flag !--drop;other.exe=--flag2" appends arguments to matching processes;
++ * "!arg" removes arg from the original command line instead. */
++static WCHAR *get_extra_args( const WCHAR *env, const UNICODE_STRING *image )
++{
++    UNICODE_STRING name, value;
++    WCHAR buffer[1024], *entry, *next, *eq;
++    const WCHAR *base = image->Buffer;
++    size_t base_len = image->Length / sizeof(WCHAR), i;
++
++    for (i = 0; i < image->Length / sizeof(WCHAR); i++)
++        if (image->Buffer[i] == '\\' || image->Buffer[i] == '/')
++        {
++            base = image->Buffer + i + 1;
++            base_len = image->Length / sizeof(WCHAR) - i - 1;
++        }
++
++    RtlInitUnicodeString( &name, L"PLAYABLE_EXTRA_ARGS" );
++    value.Buffer = buffer;
++    value.MaximumLength = sizeof(buffer) - sizeof(WCHAR);
++    value.Length = 0;
++    if (RtlQueryEnvironmentVariable_U( (WCHAR *)env, &name, &value )) return NULL;
++    buffer[value.Length / sizeof(WCHAR)] = 0;
++
++    for (entry = buffer; entry && *entry; entry = next)
++    {
++        if ((next = wcschr( entry, ';' ))) *next++ = 0;
++        if (!(eq = wcschr( entry, '=' ))) continue;
++        if (eq - entry != base_len || wcsnicmp( entry, base, base_len )) continue;
++        {
++            WCHAR *ret = RtlAllocateHeap( GetProcessHeap(), 0, (wcslen( eq + 1 ) + 1) * sizeof(WCHAR) );
++            if (ret) wcscpy( ret, eq + 1 );
++            return ret;
++        }
++    }
++    return NULL;
++}
++
++
+ /***********************************************************************
+  *           init_user_process_params
+  *
+@@ -683,7 +721,8 @@ void init_user_process_params(void)
+     WCHAR *env;
+     SIZE_T size = 0, env_size;
+     RTL_USER_PROCESS_PARAMETERS *new_params, *params = NtCurrentTeb()->Peb->ProcessParameters;
+-    UNICODE_STRING curdir;
++    UNICODE_STRING curdir, cmdline;
++    WCHAR *extra;
+ 
+     /* environment needs to be a separate memory block */
+     env_size = params->EnvironmentSize;
+@@ -693,11 +732,53 @@ void init_user_process_params(void)
+         else env[0] = 0;
+     }
+ 
+-    if (!(new_params = alloc_process_params( 1, &params->ImagePathName, &params->DllPath,
+-                                             &params->CurrentDirectory.DosPath, &params->CommandLine,
+-                                             NULL, &params->WindowTitle, &params->Desktop,
+-                                             &params->ShellInfo, &params->RuntimeInfo )))
+-        return;
++    cmdline = params->CommandLine;
++    if (env && (extra = get_extra_args( env, &params->ImagePathName )))
++    {
++        SIZE_T len = params->CommandLine.Length / sizeof(WCHAR), extra_len = wcslen( extra );
++        WCHAR *buf = RtlAllocateHeap( GetProcessHeap(), 0, (len + extra_len + 2) * sizeof(WCHAR) );
++
++        if (buf)
++        {
++            WCHAR *token = extra, *end, *out;
++            SIZE_T n;
++
++            memcpy( buf, params->CommandLine.Buffer, len * sizeof(WCHAR) );
++            out = buf + len;
++            while (*token)
++            {
++                while (*token == ' ') token++;
++                if (!*token) break;
++                for (end = token; *end && *end != ' '; end++) ;
++                n = end - token;
++                if (*token == '!')
++                {
++                    WCHAR *p;
++                    for (p = buf; p + n - 1 <= buf + len; p++)
++                        if ((p == buf || p[-1] == ' ') && !wcsncmp( p, token + 1, n - 1 ) &&
++                            (p + n - 1 == buf + len || p[n - 1] == ' '))
++                            for (SIZE_T i = 0; i < n - 1; i++) p[i] = ' ';
++                }
++                else
++                {
++                    *out++ = ' ';
++                    memcpy( out, token, n * sizeof(WCHAR) );
++                    out += n;
++                }
++                token = end;
++            }
++            *out = 0;
++            RtlInitUnicodeString( &cmdline, buf );
++        }
++        RtlFreeHeap( GetProcessHeap(), 0, extra );
++    }
++
++    new_params = alloc_process_params( 1, &params->ImagePathName, &params->DllPath,
++                                       &params->CurrentDirectory.DosPath, &cmdline,
++                                       NULL, &params->WindowTitle, &params->Desktop,
++                                       &params->ShellInfo, &params->RuntimeInfo );
++    if (cmdline.Buffer != params->CommandLine.Buffer) RtlFreeHeap( GetProcessHeap(), 0, cmdline.Buffer );
++    if (!new_params) return;
+ 
+     new_params->Environment     = env;
+     new_params->DebugFlags      = params->DebugFlags;
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index e1aea34..f012c4b 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4066,6 +4066,38 @@ NTSTATUS CDECL wine_server_handle_to_fd( HANDLE handle, unsigned int access, int
+     return WINE_UNIX_CALL( unix_wine_server_handle_to_fd, &params );
+ }
+ 
++static void load_agility_sdk_core(void)
++{
++    static BOOL done;
++    HMODULE exe = NtCurrentTeb()->Peb->ImageBaseAddress, core;
++    const char **sdk_path;
++    ANSI_STRING name;
++    UNICODE_STRING path;
++    WINE_MODREF *exe_wm;
++    WCHAR buffer[MAX_PATH], *p;
++    DWORD len, i;
++
++    if (done) return;
++    done = TRUE;
++    if (!(exe_wm = get_modref( exe ))) return;
++    RtlInitAnsiString( &name, "D3D12SDKPath" );
++    if (LdrGetProcedureAddress( exe, &name, 0, (void **)&sdk_path ) || !*sdk_path) return;
++
++    len = exe_wm->ldr.FullDllName.Length / sizeof(WCHAR);
++    if (len >= MAX_PATH) return;
++    memcpy( buffer, exe_wm->ldr.FullDllName.Buffer, len * sizeof(WCHAR) );
++    buffer[len] = 0;
++    if (!(p = wcsrchr( buffer, '\\' ))) return;
++    p++;
++    for (i = 0; (*sdk_path)[i] && p - buffer + 16 < MAX_PATH; i++) *p++ = (unsigned char)(*sdk_path)[i];
++    if (p > buffer && p[-1] != '\\') *p++ = '\\';
++    wcscpy( p, L"D3D12Core.dll" );
++
++    RtlInitUnicodeString( &path, buffer );
++    TRACE( "loading Agility SDK core %s\n", debugstr_w(buffer) );
++    LdrLoadDll( NULL, 0, &path, &core );
++}
++
+ /******************************************************************
+  *		LdrLoadDll (NTDLL.@)
+  */
+@@ -4088,6 +4120,8 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR path_name, DWORD flags,
+             LdrUnloadDll(wm->ldr.DllBase);
+             wm = NULL;
+         }
++        else if (!wcsicmp( wm->ldr.BaseDllName.Buffer, L"d3d12.dll" ))
++            load_agility_sdk_core();
+     }
+     *hModule = (wm) ? wm->ldr.DllBase : NULL;
+ 
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 494e056..25f2b9c 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -23,6 +23,10 @@
+ #endif
+ 
+ #include "config.h"
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ #include <assert.h>
+ #include <errno.h>
+@@ -1502,6 +1506,126 @@ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr,
+ /***********************************************************************
+  *           find_builtin_dll
+  */
++static const char *d3dmetal_dll_names[] = { "dxgi.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "atidxx64.dll",
++                                            "nvapi64.dll", "nvngx.dll", "nvngx-on-metalfx.dll", NULL };
++static const char *dxmt_dll_names[] = { "dxgi.dll", "d3d11.dll", "d3d10core.dll", "nvapi64.dll", "nvngx.dll", NULL };
++
++static BOOL name_in_list( const char *list, const char *name )
++{
++    const char *p = list;
++
++    while (*p)
++    {
++        size_t n = strcspn( p, ";" );
++        if (n == strlen( name ) && !strncasecmp( p, name, n )) return TRUE;
++        p += n;
++        if (*p) p++;
++    }
++    return FALSE;
++}
++
++static void apply_env_entry( char *entry, const char *base )
++{
++    char *var, *next_var, *eq, *colon;
++
++    if (!(colon = strchr( entry, ':' ))) return;
++    *colon = 0;
++    if (strcasecmp( entry, base )) return;
++    for (var = colon + 1; var && *var; var = next_var)
++    {
++        if ((next_var = strchr( var, ',' ))) *next_var++ = 0;
++        if (!(eq = strchr( var, '=' ))) continue;
++        *eq = 0;
++        setenv( var, eq + 1, 1 );
++    }
++}
++
++/* PLAYABLE_PROCESS_ENV="game.exe:VAR=value,VAR2=value;other.exe:VAR=value" sets variables for one process;
++ * lines of the same form in $PLAYABLE_GAMES_CONF ('#' starts a comment) are applied afterwards. */
++static void apply_process_env( const char *base )
++{
++    const char *spec = getenv( "PLAYABLE_PROCESS_ENV" ), *conf = getenv( "PLAYABLE_GAMES_CONF" );
++    char *copy, *entry, *next, line[1024];
++    FILE *file;
++
++    if (spec && (copy = strdup( spec )))
++    {
++        for (entry = copy; entry && *entry; entry = next)
++        {
++            if ((next = strchr( entry, ';' ))) *next++ = 0;
++            apply_env_entry( entry, base );
++        }
++        free( copy );
++    }
++    if (!conf || !(file = fopen( conf, "r" ))) return;
++    while (fgets( line, sizeof(line), file ))
++    {
++        size_t len = strcspn( line, "#\r\n" );
++        while (len && (line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
++        line[len] = 0;
++        apply_env_entry( line, base );
++    }
++    fclose( file );
++}
++
++/* Returns the graphics DLL directory (D3DMetal or DXMT, chosen per process with PLAYABLE_DX) for the given DLL. */
++static const char *get_d3dmetal_dir( const char *name )
++{
++    static int enabled = -1;
++    static const char *dir;
++    static const char **names = d3dmetal_dll_names;
++    unsigned int i;
++
++    if (enabled == -1)
++    {
++        const char *exclude = getenv( "PLAYABLE_D3DMETAL_EXCLUDE" ), *mode;
++        const char *hud = getenv( "PLAYABLE_HUD" ), *hud_exclude = getenv( "PLAYABLE_HUD_EXCLUDE" );
++        RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++        char image[MAX_PATH] = "", *base = image, *p;
++
++        if (!(dir = getenv( "PLAYABLE_D3DMETAL_DIR" )) || !*dir) return NULL;
++        if (!params || !params->ImagePathName.Length) return NULL;
++        ntdll_wcstoumbs( params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
++                         image, sizeof(image) - 1, FALSE );
++        for (p = image; *p; p++)
++        {
++            if (*p == '\\' || *p == '/') base = p + 1;
++            else if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
++        }
++        if (!exclude) exclude = "steam.exe;steamwebhelper.exe;steamservice.exe;gameoverlayui64.exe;"
++                                "launcher.exe;launcherpatcher.exe;rockstarservice.exe;socialclubhelper.exe;"
++                                "playgtav.exe;explorer.exe;services.exe;winedevice.exe;rpcss.exe;plugplay.exe";
++        if (!hud_exclude) hud_exclude = "steamwebhelper.exe;socialclubhelper.exe";
++        enabled = !name_in_list( exclude, base );
++        if (enabled) apply_process_env( base );
++        if (enabled && (mode = getenv( "PLAYABLE_DX" )))
++        {
++            if (!strcmp( mode, "wine" )) enabled = 0;
++            else if (!strcmp( mode, "dxmt" ) && getenv( "PLAYABLE_DXMT_DIR" ))
++            {
++                dir = getenv( "PLAYABLE_DXMT_DIR" );
++                names = dxmt_dll_names;
++            }
++        }
++        if (enabled && !name_in_list( hud_exclude, base ))
++        {
++            setenv( "PLAYABLE_PROCESS_NAME", base, 1 );
++            setenv( "PLAYABLE_FPS_LOG", "1", 1 );
++#ifdef __APPLE__
++            if (!getenv( "PLAYABLE_GAME_QOS" ) || strcmp( getenv( "PLAYABLE_GAME_QOS" ), "0" ))
++            {
++                setenv( "PLAYABLE_GAME_QOS", "1", 1 );
++                pthread_set_qos_class_self_np( QOS_CLASS_USER_INTERACTIVE, 0 );
++            }
++#endif
++            if (hud && !strcmp( hud, "1" )) setenv( "MTL_HUD_ENABLED", "1", 1 );
++        }
++    }
++    if (!enabled) return NULL;
++    for (i = 0; names[i]; i++) if (!strcmp( name, names[i] )) return dir;
++    return NULL;
++}
++
+ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name, void **module,
+                                   SIZE_T *size_ptr, SECTION_IMAGE_INFORMATION *image_info,
+                                   ULONG_PTR limit_low, ULONG_PTR limit_high, USHORT search_machine,
+@@ -1512,6 +1636,7 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+     const char *pe_dir = get_pe_dir( search_machine );
+     const char *so_dir = get_so_dir( current_machine );
+     const char *pe_build_dir = build_dir;
++    const char *d3dmetal_dir;
+     OBJECT_ATTRIBUTES attr;
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;
+     BOOL found_image = FALSE;
+@@ -1592,6 +1717,19 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+     }
+ 
++    if ((d3dmetal_dir = get_d3dmetal_dir( file + pos + 1 )) && strlen( d3dmetal_dir ) <= dll_path_maxlen)
++    {
++        ptr = file + pos;
++        ptr = prepend( ptr, pe_dir, strlen(pe_dir) );
++        ptr = prepend( ptr, d3dmetal_dir, strlen(d3dmetal_dir) );
++        status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
++                                       load_machine, prefer_native, offset );
++        ptr = file + pos;
++        ptr = prepend( ptr, so_dir, strlen(so_dir) );
++        ptr = prepend( ptr, d3dmetal_dir, strlen(d3dmetal_dir) );
++        if (status != STATUS_DLL_NOT_FOUND) goto done;
++    }
++
+     for (i = 0; dll_paths[i]; i++)
+     {
+         ptr = file + pos;
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index f1324c7..2e1345a 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -23,6 +23,9 @@
+ #endif
+ 
+ #include "config.h"
++#ifdef __APPLE__
++#include <pthread/qos.h>
++#endif
+ 
+ #include <assert.h>
+ #include <errno.h>
+@@ -1456,6 +1459,12 @@ NTSTATUS WINAPI GPT_IMPORT(NtCreateThreadEx)( HANDLE *handle, ACCESS_MASK access
+     pthread_attr_setstack( &pthread_attr, thread_data->kernel_stack, kernel_stack_size );
+     pthread_attr_setguardsize( &pthread_attr, 0 );
+     pthread_attr_setscope( &pthread_attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
++#ifdef __APPLE__
++    {
++        const char *qos = getenv( "PLAYABLE_GAME_QOS" );
++        if (qos && !strcmp( qos, "1" )) pthread_attr_set_qos_class_np( &pthread_attr, QOS_CLASS_USER_INTERACTIVE, 0 );
++    }
++#endif
+     InterlockedIncrement( &nb_threads );
+     if (pthread_create( &pthread_id, &pthread_attr, (void * (*)(void *))start_thread, teb ))
+     {
+diff --git a/dlls/ucrtbase/ucrtbase.spec b/dlls/ucrtbase/ucrtbase.spec
+index f84610f..4da6ebf 100644
+--- a/dlls/ucrtbase/ucrtbase.spec
++++ b/dlls/ucrtbase/ucrtbase.spec
+@@ -1361,7 +1361,7 @@
+ @ cdecl _o__strdate_s(ptr long) _strdate_s
+ @ cdecl _o__strdup(str) _strdup
+ @ cdecl _o__strerror(long) _strerror
+-@ stub _o__strerror_s
++@ cdecl _o__strerror_s(ptr long str) _strerror_s
+ @ cdecl _o__strftime_l(ptr long str ptr ptr) _strftime_l
+ @ cdecl _o__stricmp(str str) _stricmp
+ @ cdecl _o__stricmp_l(str str ptr) _stricmp_l
+@@ -1928,7 +1928,7 @@
+ @ cdecl _strdate_s(ptr long)
+ @ cdecl _strdup(str)
+ @ cdecl _strerror(long)
+-@ stub _strerror_s
++@ cdecl _strerror_s(ptr long str)
+ @ cdecl _strftime_l(ptr long str ptr ptr)
+ @ cdecl _stricmp(str str)
+ @ cdecl _stricmp_l(str str ptr)
+diff --git a/dlls/msvcr80/msvcr80.spec b/dlls/msvcr80/msvcr80.spec
+--- a/dlls/msvcr80/msvcr80.spec
++++ b/dlls/msvcr80/msvcr80.spec
+@@ -1042,7 +1042,7 @@
+ @ cdecl _strdate_s(ptr long)
+ @ cdecl _strdup(str)
+ @ cdecl _strerror(long)
+-@ stub _strerror_s
++@ cdecl _strerror_s(ptr long str)
+ @ cdecl _strftime_l(ptr long str ptr ptr)
+ @ cdecl _stricmp(str str)
+ @ cdecl _stricmp_l(str str ptr)
+diff --git a/dlls/msvcr90/msvcr90.spec b/dlls/msvcr90/msvcr90.spec
+--- a/dlls/msvcr90/msvcr90.spec
++++ b/dlls/msvcr90/msvcr90.spec
+@@ -1017,7 +1017,7 @@
+ @ cdecl _strdate_s(ptr long)
+ @ cdecl _strdup(str)
+ @ cdecl _strerror(long)
+-@ stub _strerror_s
++@ cdecl _strerror_s(ptr long str)
+ @ cdecl _strftime_l(ptr long str ptr ptr)
+ @ cdecl _stricmp(str str)
+ @ cdecl _stricmp_l(str str ptr)
+diff --git a/dlls/msvcr100/msvcr100.spec b/dlls/msvcr100/msvcr100.spec
+--- a/dlls/msvcr100/msvcr100.spec
++++ b/dlls/msvcr100/msvcr100.spec
+@@ -1510,7 +1510,7 @@
+ @ cdecl _strdate_s(ptr long)
+ @ cdecl _strdup(str)
+ @ cdecl _strerror(long)
+-@ stub _strerror_s
++@ cdecl _strerror_s(ptr long str)
+ @ cdecl _strftime_l(ptr long str ptr ptr)
+ @ cdecl _stricmp(str str)
+ @ cdecl _stricmp_l(str str ptr)
+diff --git a/dlls/msvcr110/msvcr110.spec b/dlls/msvcr110/msvcr110.spec
+--- a/dlls/msvcr110/msvcr110.spec
++++ b/dlls/msvcr110/msvcr110.spec
+@@ -1696,7 +1696,7 @@
+ @ cdecl _strdate_s(ptr long)
+ @ cdecl _strdup(str)
+ @ cdecl _strerror(long)
+-@ stub _strerror_s
++@ cdecl _strerror_s(ptr long str)
+ @ cdecl _strftime_l(ptr long str ptr ptr)
+ @ cdecl _stricmp(str str)
+ @ cdecl _stricmp_l(str str ptr)
+diff --git a/dlls/msvcr120/msvcr120.spec b/dlls/msvcr120/msvcr120.spec
+--- a/dlls/msvcr120/msvcr120.spec
++++ b/dlls/msvcr120/msvcr120.spec
+@@ -1708,7 +1708,7 @@
+ @ cdecl _strdate_s(ptr long)
+ @ cdecl _strdup(str)
+ @ cdecl _strerror(long)
+-@ stub _strerror_s
++@ cdecl _strerror_s(ptr long str)
+ @ cdecl _strftime_l(ptr long str ptr ptr)
+ @ cdecl _stricmp(str str)
+ @ cdecl _stricmp_l(str str ptr)
